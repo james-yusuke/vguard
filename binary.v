@@ -11,6 +11,7 @@ struct Section {
 struct Symbol {
 	section int
 	address u64
+	size    u64
 }
 
 struct Image {
@@ -142,6 +143,11 @@ fn elf_image(data []u8) !Image {
 				symbols[name] = Symbol{
 					section: sid
 					address: number(symtab, offset + 8, 8)!
+					size:    if symtab[start + 4] & 15 == 2 {
+						number(symtab, offset + 16, 8)!
+					} else {
+						0
+					}
 				}
 			}
 		}

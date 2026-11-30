@@ -552,6 +552,9 @@ fn (bundle &Bundle) read_runtime_ssa(report Diagnosis, path string, options Runt
 		-1
 	} else {
 		location := report.location or { return error('a crash needs a mapped SSA instruction to anchor the runtime trace') }
+		if location.precision in ['native_probe_before_ssa', 'native_probe_after_ssa'] {
+			return error('the stop is in a runtime probe without a verified instruction event')
+		}
 		if location.ssa_value < 0 {
 			return error('the stop has no mapped native SSA instruction')
 		}

@@ -11,7 +11,7 @@ const usage = 'VGuard traces V binary failures to their source.
 
   vguard build <file-or-directory> --v <compiler> --backend <backend> --target <os/arch>
                --out <new-directory> [--prod] [--trace-build] [--trace-ssa] [--trace-runtime] [--trace-hangs] [--memory]
-               [--wasm-heap] [--object | --hot-fn <symbol>] [--ssa-function <LLVM symbols>] [--v-arg <arg>]...
+               [--retain-ssa] [--wasm-heap] [--object | --hot-fn <symbol>] [--ssa-function <LLVM symbols>] [--v-arg <arg>]...
   vguard resolve <build.json> (--address <va> | --pc <pc> --load-base <base> |
                 --offset <bytes> [--section <number>]) [--json] [--machine]
   vguard run <build.json> [--case <case.json>] [--json | --ssa] [--dataflow] [--machine]
@@ -55,7 +55,7 @@ fn parse_options(command string, args []string) !Arguments {
 	boolean := match command {
 		'build' {
 			['--prod', '--object', '--memory', '--trace-build', '--trace-ssa', '--trace-hangs',
-				'--trace-runtime', '--wasm-heap']
+				'--trace-runtime', '--retain-ssa', '--wasm-heap']
 		}
 		'resolve' { ['--json', '--machine'] }
 		'run' {
@@ -331,6 +331,7 @@ fn cli(argv []string) !int {
 			wasm_heap:     opts.switches['--wasm-heap']
 			trace_hangs:   opts.switches['--trace-hangs']
 			trace_runtime: opts.switches['--trace-runtime']
+			retain_ssa:    opts.switches['--retain-ssa']
 			object:        opts.switches['--object']
 			hot_fn:        opts.values['--hot-fn']
 		}

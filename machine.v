@@ -6,27 +6,31 @@ import strings
 const max_machine_range_bytes = u64(128)
 
 struct NativeValueHome {
-	function          string
-	value             int
-	register          string               @[omitempty]
-	frame_offset      ?int                 @[omitempty]
-	object_offset     ?int                 @[omitempty]
-	object_alignment  ?int                 @[omitempty]
-	object_size       ?int                 @[omitempty]
-	redzone_before    ?int                 @[omitempty]
-	redzone_after     ?int                 @[omitempty]
-	snapshot_bytes    int                  @[omitempty]
-	snapshot_argument bool                 @[omitempty]
-	argument_entry    ?NativeArgumentEntry @[omitempty]
+	function                 string
+	value                    int
+	register                 string               @[omitempty]
+	frame_offset             ?int                 @[omitempty]
+	object_offset            ?int                 @[omitempty]
+	object_alignment         ?int                 @[omitempty]
+	object_size              ?int                 @[omitempty]
+	redzone_before           ?int                 @[omitempty]
+	redzone_after            ?int                 @[omitempty]
+	snapshot_bytes           int                  @[omitempty]
+	snapshot_aggregate_bytes int                  @[omitempty]
+	snapshot_argument        bool                 @[omitempty]
+	argument_entry           ?NativeArgumentEntry @[omitempty]
 }
 
 struct NativeArgumentEntry {
 	ready             int
 	register          string @[omitempty]
 	stack_offset      ?int
-	stack_adjusted    int  @[omitempty]
-	frame_ready       int  @[omitempty]
-	preserve_register bool @[omitempty]
+	stack_adjusted    int    @[omitempty]
+	frame_ready       int    @[omitempty]
+	preserve_register bool   @[omitempty]
+	aggregate_bytes   int    @[omitempty]
+	indirect          bool   @[omitempty]
+	next_register     string @[omitempty]
 }
 
 struct MachineCodeRange {

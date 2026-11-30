@@ -245,8 +245,11 @@ Use `regress --include-exits` to also compare reproducible nonzero exit codes.
 `regress --compiler-series` rebuilds the same source with the compiler versions
 needed for a binary search. Give it a `build` object with `source`, `backend`,
 `target` and any `args`, and an ordered `compilers` array of `{ "label": "…", "path": "…" }`
-entries. It runs each tested version twice. The reported boundary assumes the
-behavior changes once in the supplied order.
+entries. It runs each tested version twice. The default binary search assumes
+that behavior changes once in the supplied order. Set `"strategy": "ordered"`
+in the series JSON to check each version in order until it finds the first
+repeatable deviation from the first version. This also detects a deviation
+when a later version returns to the baseline behavior.
 
 `record <build.json> --out <new-directory>` records scalar assignments, branches,
 and returns from a standalone program with a successful, matching baseline.
@@ -389,9 +392,41 @@ different frame. Recovering live SSA values from the snapshot requires
 instruction-level liveness information. On Linux AMD64 and ARM64, build with
 `--trace-ssa` and use `run --recover-ssa` with a Python-enabled GDB to read
 live scalar register and stack homes at a stop. `--at <linked-address>` stops
-at a chosen machine instruction boundary. In a function prologue, the compiler
-records when an argument moves from its incoming ABI register or stack slot
-to its final home. The report identifies which location supplied the value.
+at a chosen machine instruction boundary. The compiler records the exact
+function prologue in `native_prologues`, independently of the source map and
+runtime probes. Each argument is read from its incoming ABI location until the
+spill completes, then from its final home. By-value aggregates of 9 to 256
+bytes can be read from the incoming register pair, stack data, or ABI pointer,
+as appropriate for the backend. The snapshot identifies the location that
+supplied the bytes, for up to eight aggregate arguments per function. A prologue
+stop reports `function_prologue` for the actual stopped frame. `resolve` still
+reports no source range there.
+For supported scalar operations, call results, and lowered scalar phi copies,
+the compiler records where the completed value is still in a temporary or ABI
+register. A stop in that range reports the value as `result_register` before the
+final store. Phi copies report the destination SSA value for the path taken.
+At the final jump after edge copies, `native_edge_before_successor` identifies
+the selected successor's live SSA state before its first non-phi instruction.
+When the branch snapshot is also readable, its successor is included under
+`stopped_ssa.native_successor`.
+For selected nonescaping aggregate copies, VGuard also reads 9 to 256 bytes
+from a stable stack slot once the copy has completed. It reports the exact
+bytes, including padding, in `bits` as `frame_aggregate`. VGuard considers up
+to eight such slots per function.
+
+With `--trace-runtime`, the compiler also records recovery windows for its
+runtime probes outside the source-map ranges. In these windows VGuard reads
+live frame slots and preserved registers. The snapshot's
+`location.precision` identifies the SSA state as `native_probe_before_ssa`
+or `native_probe_after_ssa`. Its SSA ID identifies the state boundary.
+The report leaves the source position empty there, and `resolve` continues to
+report that the probe address has no source range.
+
+`--at` can also stop inside a sized function symbol in the ELF executable,
+such as a linked C helper. At an unmapped stop, the snapshot can come from a
+recoverable V caller. The snapshot's `frame` identifies the unwound frame,
+and the report's `address` identifies the actual stop. Recovery requires live
+homes and sufficient unwind information.
 In a return sequence, homes remain eligible through the instruction boundary
 where frame restoration begins. After frame restoration starts, VGuard reads
 integer, pointer, and floating-point results from the backend's return register
@@ -412,6 +447,39 @@ Combine `--stack` to read known homes in additional unwindable frames.
 The compiler also records boundaries inside conditional branch sequences where
 the incoming SSA homes remain intact, including a stub that starts on a
 different branch after an earlier stub writes phi values.
+
+### Retain SSA definitions across native stops
+
+Build a standalone Linux AMD64 or ARM64 executable with `--retain-ssa`.
+The flag enables SSA analysis and gives each active invocation private slots
+for completed scalar and materialized aggregate SSA definitions in the traced source. Run with
+`--recover-ssa` and optionally `--at <linked-address>` to read those slots.
+This does not require a runtime event log.
+
+`stopped_ssa.retained_values` records the last completed instance of each
+captured SSA definition in that frame. The entries use the
+`native_ssa_retained_definition` evidence label. The existing `values` field
+continues to represent live homes or other values supported at the stop.
+During publication the debugger can also read the completed definition from
+its compiler-confirmed home with `native_ssa_completed_definition` evidence.
+In a gap in the source map, the report uses `native_retained_frame` for the
+actual stopped frame, and `resolve` still reports that the address has no
+source range. Publication markers are reset at function entry, so recursive
+invocations and later uses of the same stack address have independent values.
+
+The number of retained definitions follows the emitted function. Aggregate
+payloads alternate between two private slots so a stop during a copy can still
+read the last published bytes. Debugger memory and output limits can truncate
+large reports, as indicated by `retained_truncated`.
+
+While still in the return sequence, GDB can reconstruct the frame address
+from the compiler's restore boundaries and verify the released stack bytes
+against a fingerprint in a scratch register. It reports a successful check
+as `native_ssa_retained_after_teardown`. This works at a direct breakpoint
+or a signal stop with the frame bytes intact. Older bundles can still use
+`--at` with `native_ssa_retained_before_teardown`. Recovery of the released
+slots ends at the return to the caller. The ABI argument and return-register
+recovery still applies during frame setup and teardown.
 
 ### Inspect runtime SSA values, branches, and memory dependencies
 
@@ -453,8 +521,8 @@ Run it with `run --hangs --case case.json` and set the case's `timeout_ms`.
 At timeout, the report identifies a `deadlock` from a cycle in the recorded
 `sync.Mutex` and `sync.RwMutex` ownership and wait events, or an
 `infinite_loop` from a recorded entry into a statically proven loop. This covers
-unconditional loops and conditions that can be proven true from Boolean literals,
-including short-circuit expressions. The loop body may be empty, contain an
+unconditional loops and conditions proven true from Boolean literals or integer
+literal comparisons, including short-circuit expressions. The loop body may be empty, contain an
 unlabeled `continue`, or follow constant branches that can only start the next
 iteration. For constant branches, `hang.evidence` records the observed loop entry
 and `hang.proof_evidence` identifies the compiler's control-flow proof. Other

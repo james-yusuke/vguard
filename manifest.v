@@ -6,6 +6,7 @@ import os
 import time
 
 const map_version = 1
+const max_recovery_aggregate_bytes = 256
 
 struct RawRange {
 	function        string
@@ -21,6 +22,12 @@ struct RawRange {
 	recovery_prefix int                 @[omitempty]
 	return_home     ?NativeReturnHome   @[omitempty]
 	control_homes   ?NativeControlHomes @[omitempty]
+	result_home     ?NativeResultHome   @[omitempty]
+	transfer_home   ?NativeTransferHome @[omitempty]
+	aggregate_bytes int                 @[omitempty]
+	retained_end    int                 @[omitempty]
+	retained_value  int                 @[omitempty]
+	retired_fp      int                 @[omitempty]
 }
 
 struct NativeControlHomes {
@@ -35,18 +42,60 @@ struct NativeReturnHome {
 	register string
 }
 
+struct NativeResultHome {
+	ready    int
+	bytes    int
+	register string
+}
+
+struct NativeTransferHome {
+	value    int
+	ready    int
+	bytes    int
+	register string
+}
+
+struct NativeRecoveryWindow {
+	function string
+	symbol   string
+	start    int
+	end      int
+	value    int
+	op       string
+	phase    string
+}
+
+struct NativeEdge {
+	function string
+	symbol   string
+	start    int
+	end      int
+	value    int
+	target   int
+}
+
+struct NativePrologue {
+	function string
+	symbol   string
+	end      int
+}
+
 struct SourceMap {
-	version       int
-	format        string
-	backend       string
-	target_os     string
-	arch          string
-	revision      string
-	sha256        string
-	ssa_sha256    string
-	ranges        []RawRange
-	native_homes  ?[]NativeValueHome @[omitempty]
-	native_memory bool               @[omitempty]
+	version          int
+	format           string
+	backend          string
+	target_os        string
+	arch             string
+	revision         string
+	sha256           string
+	ssa_sha256       string
+	ranges           []RawRange
+	native_homes     ?[]NativeValueHome     @[omitempty]
+	native_memory    bool                   @[omitempty]
+	native_recovery  []NativeRecoveryWindow @[omitempty]
+	native_prologues []NativePrologue       @[omitempty]
+	native_edges     []NativeEdge           @[omitempty]
+	native_retention []NativeRetention      @[omitempty]
 }
 
 struct BuildOptions {
@@ -60,6 +109,7 @@ struct BuildOptions {
 	wasm_heap     bool @[omitempty]
 	trace_hangs   bool @[omitempty]
 	trace_runtime bool @[omitempty]
+	retain_ssa    bool @[omitempty]
 	object        bool
 	hot_fn        string
 }
@@ -96,18 +146,28 @@ struct PlacedRange {
 	recovery_prefix int
 	return_home     ?NativeReturnHome
 	control_homes   ?NativeControlHomes
+	result_home     ?NativeResultHome
+	transfer_home   ?NativeTransferHome
+	aggregate_bytes int
+	retained_end    u64
+	retained_value  int
+	retired_fp      int
 	location        Location
 }
 
 struct Bundle {
-	manifest        Manifest
-	artifact        string
-	artifact_sha256 string
-	image           Image
-	ranges          []PlacedRange
-	native_homes    ?[]NativeValueHome
-	ssa_path        string
-	ssa_sha256      string
+	manifest         Manifest
+	artifact         string
+	artifact_sha256  string
+	image            Image
+	ranges           []PlacedRange
+	native_homes     ?[]NativeValueHome
+	native_recovery  []NativeRecoveryWindow
+	native_prologues []NativePrologue
+	native_edges     []NativeEdge
+	native_retention []NativeRetention
+	ssa_path         string
+	ssa_sha256       string
 }
 
 fn digest(data []u8) string {
@@ -176,7 +236,7 @@ struct BuildOutput {
 }
 
 fn build(options BuildOptions, out string, trace bool, output BuildOutput) !string {
-	trace_ssa := output.trace_ssa || options.trace_runtime
+	trace_ssa := output.trace_ssa || options.trace_runtime || options.retain_ssa
 	target := options.target.split('/')
 	if target.len != 2 || target[0] == '' || target[1] !in ['amd64', 'arm64', 'wasm32'] {
 		return error('--target expects OS/amd64, OS/arm64 or wasm32_emscripten/wasm32')
@@ -190,6 +250,11 @@ fn build(options BuildOptions, out string, trace bool, output BuildOutput) !stri
 	llvm_trace := output.trace_ssa && options.backend in ['c', 'fastc']
 	if output.ssa_function != '' && !llvm_trace {
 		return error('--ssa-function requires --trace-ssa with the C or FastC backend')
+	}
+	if options.retain_ssa && (target[0] != 'linux' || options.backend !in ['amd64', 'arm64']
+		|| options.backend != target[1] || options.object || options.hot_fn != '' || options.memory
+		|| options.args.any(it in ['-shared', '--shared'])) {
+		return error('--retain-ssa requires a standalone Linux AMD64 or ARM64 executable')
 	}
 	if options.trace_hangs && (options.backend != 'c' || target[0] !in ['linux', 'macos']
 		|| options.memory || options.object || options.hot_fn != ''
@@ -246,6 +311,9 @@ fn build(options BuildOptions, out string, trace bool, output BuildOutput) !stri
 	}
 	if trace_ssa && !llvm_trace {
 		args << '-vguard-ssa-analysis'
+	}
+	if options.retain_ssa {
+		args << '-vguard-retain-ssa'
 	}
 	if options.object {
 		args << '-is_o'
@@ -373,14 +441,18 @@ fn read_bundle(manifest Manifest, directory string) !Bundle {
 		validate_wasm_heap_ranges(manifest.options, img, ranges, data)!
 	}
 	return Bundle{
-		manifest:        manifest
-		artifact:        artifact
-		artifact_sha256: source_map.sha256
-		image:           img
-		ranges:          ranges
-		native_homes:    source_map.native_homes
-		ssa_path:        map_path + '.ssa'
-		ssa_sha256:      source_map.ssa_sha256
+		manifest:         manifest
+		artifact:         artifact
+		artifact_sha256:  source_map.sha256
+		image:            img
+		ranges:           ranges
+		native_homes:     source_map.native_homes
+		native_recovery:  source_map.native_recovery
+		native_prologues: source_map.native_prologues
+		native_edges:     source_map.native_edges
+		native_retention: source_map.native_retention
+		ssa_path:         map_path + '.ssa'
+		ssa_sha256:       source_map.ssa_sha256
 	}
 }
 
@@ -436,6 +508,35 @@ fn placed_ranges(img Image, entries []RawRange) ![]PlacedRange {
 				return error('invalid stable control-flow homes in ${entry.function}')
 			}
 		}
+		if result_home := entry.result_home {
+			if entry.value <= 0 || result_home.ready <= 0
+				|| result_home.ready >= entry.end - entry.start
+				|| result_home.bytes !in [1, 2, 4, 8]
+				|| result_home.register !in ['rax', 'x8'] {
+				return error('invalid native result home in ${entry.function}')
+			}
+		}
+		if transfer := entry.transfer_home {
+			if entry.op !in ['call', 'call_indirect', 'assign'] || entry.value <= 0 || transfer.value <= 0
+				|| (entry.op != 'assign' && transfer.value != entry.value)
+				|| transfer.ready <= 0 || transfer.ready >= entry.end - entry.start
+				|| transfer.bytes !in [1, 2, 4, 8] || transfer.register !in ['rax', 'x0', 'x8'] {
+				return error('invalid native transfer home in ${entry.function}')
+			}
+		}
+		if entry.aggregate_bytes != 0 && (entry.op != 'load' || entry.value <= 0
+			|| entry.aggregate_bytes <= 8 || entry.aggregate_bytes > max_recovery_aggregate_bytes) {
+			return error('invalid aggregate snapshot width in ${entry.function}')
+		}
+		if (entry.retained_end != 0 || entry.retained_value != 0)
+			&& (entry.retained_value <= 0 || entry.retained_end <= entry.end
+				|| u64(entry.retained_end) > section.size - start) {
+			return error('invalid native retention write in ${entry.function}')
+		}
+		if entry.retired_fp != 0 && (entry.op != 'ret' || entry.retired_fp <= entry.recovery_prefix
+			|| entry.retired_fp >= entry.end - entry.start) {
+			return error('invalid native frame restoration offset in ${entry.function}')
+		}
 		result << PlacedRange{
 			section:         section.index
 			start:           start + u64(entry.start)
@@ -444,6 +545,16 @@ fn placed_ranges(img Image, entries []RawRange) ![]PlacedRange {
 			recovery_prefix: entry.recovery_prefix
 			return_home:     entry.return_home
 			control_homes:   entry.control_homes
+			result_home:     entry.result_home
+			transfer_home:   entry.transfer_home
+			aggregate_bytes: entry.aggregate_bytes
+			retained_end:    if entry.retained_end > 0 {
+				start + u64(entry.retained_end)
+			} else {
+				0
+			}
+			retained_value:  entry.retained_value
+			retired_fp:      entry.retired_fp
 			location:        Location{
 				function:   entry.function
 				file:       entry.file

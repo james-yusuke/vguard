@@ -49,6 +49,105 @@ fn test_stopped_literals_require_compiler_width_and_preserve_bits() {
 	assert stopped_literal(SsaOperand{ ...literal, kind: 'global' }) == none
 }
 
+fn test_stopped_result_requires_a_completed_definition_in_the_top_frame() {
+	region := RecoveryRange{
+		start:       0x100
+		end:         0x110
+		result_home: NativeResultHome{ ready: 8, bytes: 1, register: 'rax' }
+	}
+	frame := DebuggerValueFrame{ result_bits: '0xfe' }
+	location := Location{ ssa_value: 15, ssa_opcode: 'xor' }
+	assert stopped_result_value(frame, location, region, 7) == none
+	assert stopped_result_value(frame, location, region, 16) == none
+	assert stopped_result_value(DebuggerValueFrame{ ...frame, index: 1 }, location, region, 8) == none
+	assert stopped_result_value(DebuggerValueFrame{ ...frame, result_bits: '0x1fe' }, location,
+		region, 8) == none
+	value := stopped_result_value(frame, location, region, 8) or { panic('missing completed result') }
+	assert value.value == 15 && value.bits == '0xfe' && value.bytes == 1
+	assert value.storage == 'result_register' && value.register == 'rax'
+}
+
+fn test_stopped_phi_transfer_uses_the_copy_destination() {
+	region := RecoveryRange{
+		start:         0x100
+		end:           0x110
+		transfer_home: NativeTransferHome{ value: 10, ready: 8, bytes: 8, register: 'x8' }
+	}
+	instruction := SsaInstruction{
+		id:       90
+		op:       'assign'
+		operands: [SsaOperand{ id: 10, role: 'definition', kind: 'phi_result' },
+			SsaOperand{ id: 11, role: 'use', kind: 'argument' }]
+	}
+	frame := DebuggerValueFrame{ transfer_bits: '0x28' }
+	assert stopped_transfer_value(frame, instruction, region, 7) == none
+	assert stopped_transfer_value(frame, instruction, region, 16) == none
+	assert stopped_transfer_value(frame, SsaInstruction{ ...instruction, op: 'call' }, region,
+		8) == none
+	value := stopped_transfer_value(frame, instruction, region, 8) or { panic('missing phi transfer') }
+	assert value.value == 10 && value.bits == '0x28' && value.register == 'x8'
+}
+
+fn test_aggregate_snapshot_rejects_escaped_slots_and_keeps_all_bytes() {
+	load := SsaInstruction{ id: 14, function: 'probe', op: 'load' }
+	use := SsaInstruction{
+		id:       15
+		function: 'probe'
+		op:       'store'
+		operands: [SsaOperand{ id: 14, role: 'use', kind: 'instruction' }]
+	}
+	loads := {
+		14: PlacedRange{ aggregate_bytes: 16, location: Location{ function: 'probe' } }
+	}
+	graph := SsaGraph{ instructions: [load, use] }
+	assert stable_aggregate_widths(graph, loads, {})[14] == 16
+	escape := SsaInstruction{ ...use, op: 'get_element_ptr' }
+	assert stable_aggregate_widths(SsaGraph{ instructions: [load, use, escape] }, loads,
+		{}).len == 0
+	assembly := SsaInstruction{ id: 16, function: 'probe', op: 'inline_asm' }
+	assert stable_aggregate_widths(SsaGraph{ instructions: [load, use, assembly] }, loads,
+		{}).len == 0
+	home := NativeValueHome{ value: 14, frame_offset: -24, snapshot_aggregate_bytes: 16 }
+	assert stopped_home_reading(home, DebuggerValue{ id: 14, bits: '0x11' }) == none
+	bits := '0x0000000000000000fedcba9876543210'
+	value := stopped_home_reading(home, DebuggerValue{ id: 14, bits: bits }) or {
+		panic('missing aggregate bytes')
+	}
+	assert value.bits == bits && value.bytes == 16 && value.storage == 'frame_aggregate'
+}
+
+fn test_result_home_is_optional_and_bounded_by_the_machine_range() {
+	image := Image{
+		format:   'elf'
+		sections: [Section{ index: 1, address: 0x1000, size: 64 }]
+		symbols:  {
+			'probe': Symbol{ section: 1, address: 0x1000 }
+		}
+	}
+	legacy := json2.decode[RawRange]('{"function":"probe","symbol":"probe","start":4,"end":12,"value":3,"op":"xor"}') or {
+		panic(err)
+	}
+	legacy_ranges := placed_ranges(image, [legacy]) or { panic(err) }
+	assert legacy_ranges[0].result_home == none
+	assert !json2.encode(legacy).contains('"result_home"')
+	home := NativeResultHome{ ready: 4, bytes: 8, register: 'rax' }
+	current := RawRange{ ...legacy, result_home: home }
+	current_ranges := placed_ranges(image, [current]) or { panic(err) }
+	assert (current_ranges[0].result_home or { panic('missing result home') }).ready == 4
+	for invalid in [
+		NativeResultHome{ ...home, ready: 0 },
+		NativeResultHome{ ...home, ready: 8 },
+		NativeResultHome{ ...home, bytes: 3 },
+		NativeResultHome{ ...home, register: 'rdx' },
+	] {
+		placed_ranges(image, [RawRange{ ...current, result_home: invalid }]) or {
+			assert err.msg().contains('invalid native result home')
+			continue
+		}
+		assert false
+	}
+}
+
 fn test_rematerialization_uses_integer_semantics_and_rejects_memory_dependencies() {
 	argument := SsaOperand{ id: 1, role: 'use', kind: 'argument' }
 	three := SsaOperand{ id: 2, role: 'use', kind: 'constant', text: '3', literal_bytes: 1 }
@@ -191,9 +290,170 @@ fn test_stopped_ssa_liveness_treats_phi_inputs_as_edge_uses() {
 	}
 	before := recover_live_values(graph, Location{ function: 'f', ssa_value: 10, ssa_opcode: 'add' }, homes) or { panic(err) }
 	assert before.len == 0
+	after := recover_live_values(graph,
+		Location{ function: 'f', ssa_value: 10, ssa_opcode: 'add' }, homes,
+		after: true
+	) or { panic(err) }
+	assert after == left
 	join := recover_live_values(graph, Location{ function: 'f', ssa_value: 31, ssa_opcode: 'ret' }, homes) or { panic(err) }
 	assert join == {
 		30: true
+	}
+}
+
+fn test_elf_stop_anchor_requires_a_sized_function_inside_its_executable_section() {
+	img := Image{
+		sections: [Section{ index: 1, address: 0x1000, size: 64 }]
+		symbols:  {
+			'helper': Symbol{ section: 1, address: 0x1010, size: 8 }
+			'empty':  Symbol{ section: 1, address: 0x1020 }
+			'bad':    Symbol{ section: 1, address: 0x1030, size: 17 }
+		}
+	}
+	assert img.unmapped_function_anchor(0x1017) or { panic('no anchor') } == 0x1010
+	assert img.unmapped_function_anchor(0x1018) == none
+	assert img.unmapped_function_anchor(0x1020) == none
+	assert img.unmapped_function_anchor(0x1030) == none
+}
+
+fn test_probe_windows_leave_source_ranges_and_the_prologue_separate() {
+	source := PlacedRange{
+		section:        1
+		start:          24
+		end:            32
+		function_start: 8
+		location:       Location{ function: 'f', ssa_value: 3, ssa_opcode: 'call' }
+	}
+	window := NativeRecoveryWindow{
+		function: 'f'
+		symbol:   'f'
+		start:    8
+		end:      16
+		value:    3
+		op:       'call'
+		phase:    'before'
+	}
+	bundle := Bundle{
+		manifest:        Manifest{ options: BuildOptions{ backend: 'amd64', trace_runtime: true } }
+		image:           Image{
+			format:   'elf'
+			sections: [Section{ index: 1, address: 0x1000, size: 64 }]
+			symbols:  {
+				'f': Symbol{ section: 1, address: 0x1008 }
+			}
+		}
+		ranges:          [source]
+		native_recovery: [window]
+		native_homes:    [
+			NativeValueHome{
+				function:          'f'
+				value:             1
+				snapshot_bytes:    8
+				snapshot_argument: true
+				argument_entry:    NativeArgumentEntry{ ready: 4 }
+			},
+		]
+	}
+	plan := bundle.recovery_plan(false) or { panic(err) }
+	prologue := plan.region_at(0x100f) or { panic('no prologue') }
+	assert prologue.prologue && prologue.end == 0x1010
+	probe := plan.region_at(0x1012) or { panic('no probe') }
+	assert probe.probe_phase == 'before' && probe.end == 0x1018
+	assert bundle.match_range(1, 0x12) == none
+	assert bundle.match_range(1, 0x18) != none
+	bad := Bundle{ ...bundle, native_recovery: [window, window] }
+	bad.recovery_plan(false) or {
+		assert err.msg().contains('overlapping')
+		return
+	}
+	assert false
+}
+
+const stopped_unmapped_fixture = 'module main
+
+#flag @DIR/helper.o
+fn C.vguard_fixture_dispatch(value u64) u64
+
+@[noinline]
+fn probe(value u64) u64 {
+	returned := C.vguard_fixture_dispatch(value + 5)
+	return returned ^ value
+}
+
+fn main() {
+	assert probe(42) == 3
+}
+'
+
+fn test_gdb_recovers_values_outside_the_native_source_map() {
+	compiler := os.getenv('VGUARD_TEST_COMPILER')
+	arch := $if amd64 { 'amd64' } $else $if arm64 { 'arm64' } $else { '' }
+	if compiler == '' || os.user_os() != 'linux' || arch == '' {
+		return
+	}
+	recovery_test_gdb() or { return }
+	clang := executable('clang') or { panic(err) }
+	dir := temp_directory() or { panic(err) }
+	defer { os.rmdir_all(dir) or {} }
+	source := os.join_path(dir, 'fixture.v')
+	helper := os.join_path(dir, 'helper.c')
+	os.write_file(source, stopped_unmapped_fixture) or { panic(err) }
+	os.write_file(helper, 'unsigned long vguard_fixture_dispatch(unsigned long value) { return value - 6; }\n') or {
+		panic(err)
+	}
+	object := capture(Command{
+		executable: clang
+		args:       ['-c', helper, '-o', os.join_path(dir, 'helper.o')]
+	}) or { panic(err) }
+	assert object.status == 'exited' && object.exit_code == 0, object.stderr
+	for prod in [false, true] {
+		path := build(BuildOptions{
+			source:        source
+			compiler:      os.real_path(compiler)
+			backend:       arch
+			target:        'linux/' + arch
+			prod:          prod
+			trace_runtime: true
+			args:          ['-cc', 'clang', '-gc', 'none']
+		}, os.join_path(dir, 'build-${prod}'), false) or { panic(err) }
+		bundle := open_bundle(path) or { panic(err) }
+		call := bundle.ranges.filter(it.location.function == 'probe' && it.location.ssa_opcode == 'call')
+		assert call.len == 1
+		for phase in ['before', 'after'] {
+			windows := bundle.native_recovery.filter(it.function == 'probe'
+				&& it.value == call[0].location.ssa_value && it.phase == phase)
+			assert windows.len == 1
+			window := windows[0]
+			symbol := bundle.image.symbols[window.symbol] or { panic('missing probe symbol') }
+			pc := symbol.address + u64(window.start)
+			if _ := bundle.resolve_address(pc) {
+				assert false, 'runtime probe must stay outside the source map'
+			}
+			report := bundle.run(ExecutionCase{}, recover_ssa: true, stop_at: pc) or { panic(err) }
+			assert report.kind == 'stopped'
+			location := report.location or { panic('missing stop location') }
+			snapshot := report.stopped_ssa or { panic(report.stopped_ssa_error) }
+			assert location.ssa_value == -1 && snapshot.location.precision == 'native_probe_${phase}_ssa'
+			assert snapshot.location.ssa_value == window.value && snapshot.location.file == ''
+			assert snapshot.evidence == 'debugger_at_stop'
+			assert snapshot.values.any(it.argument && it.bits == '0x2a')
+			result := snapshot.values.filter(it.value == window.value)
+			if phase == 'before' {
+				assert result.len == 0
+			} else {
+				assert result.len == 1 && result[0].bits == '0x29'
+			}
+		}
+		foreign := bundle.image.symbols['vguard_fixture_dispatch'] or { panic('missing external helper') }
+		assert foreign.size > 0
+		external := bundle.run(ExecutionCase{}, recover_ssa: true, stop_at: foreign.address) or {
+			panic(err)
+		}
+		assert external.kind == 'stopped'
+		snapshot := external.stopped_ssa or { panic(external.stopped_ssa_error) }
+		assert snapshot.frame > 0 && snapshot.location.function == 'probe'
+		assert snapshot.values.any(it.argument && it.bits == '0x2a')
+		assert snapshot.values.all(it.value != call[0].location.ssa_value)
 	}
 }
 
@@ -203,6 +463,30 @@ const stopped_ssa_fixture = 'module main
 fn pause_site(left u64, right u64) u64 {
 	sum := left + right
 	return sum ^ left
+}
+
+@[noinline]
+fn completed_unspilled(left u64, right u64) u64 {
+	\$if arm64 {
+		asm arm64 {
+			nop
+		}
+	}
+	return left ^ right
+}
+
+@[noinline]
+fn completed_load(pointer &u64) u64 {
+	\$if amd64 {
+		asm amd64 {
+			nop
+		}
+	} \$else {
+		asm arm64 {
+			nop
+		}
+	}
+	return unsafe { *pointer }
 }
 
 @[noinline]
@@ -247,6 +531,9 @@ fn spread(a u64, b u64, c u64, d u64, e u64, f u64, g u64, h u64, i u64) u64 {
 }
 
 fn main() {
+	assert completed_unspilled(42, 3) == 41
+	value := u64(0xfedcba9876543210)
+	assert completed_load(&value) == value
 	assert caller(40) == 42
 	assert immediate() == -2
 	assert with_literal(1) == u64(0x1122334455667789)
@@ -258,22 +545,27 @@ fn main() {
 }
 '
 
+fn recovery_test_gdb() ?string {
+	gdb := executable('gdb') or { return none }
+	// Containers that translate machine instructions may lack ptrace register support.
+	probe := capture(Command{
+		executable: gdb
+		args:       ['--nx', '--batch', '-ex', 'set disable-randomization off', '-ex', 'starti',
+			'--args', '/bin/true']
+	}) or { return none }
+	if !probe.stdout.contains('Program stopped.') {
+		return none
+	}
+	return gdb
+}
+
 fn test_gdb_recovers_a_live_result_and_arguments_at_a_requested_native_stop() {
 	compiler := os.getenv('VGUARD_TEST_COMPILER')
 	arch := $if amd64 { 'amd64' } $else $if arm64 { 'arm64' } $else { '' }
 	if compiler == '' || os.user_os() != 'linux' || arch == '' {
 		return
 	}
-	gdb := executable('gdb') or { return }
-	// Containers that translate machine instructions may lack ptrace register support.
-	probe := capture(Command{
-		executable: gdb
-		args:       ['--nx', '--batch', '-ex', 'set disable-randomization off', '-ex', 'starti',
-			'--args', '/bin/true']
-	}) or { return }
-	if !probe.stdout.contains('Program stopped.') {
-		return
-	}
+	gdb := recovery_test_gdb() or { return }
 	dir := temp_directory() or { panic(err) }
 	defer { os.rmdir_all(dir) or {} }
 	source := os.join_path(dir, 'recovery.v')
@@ -303,6 +595,36 @@ fn test_gdb_recovers_a_live_result_and_arguments_at_a_requested_native_stop() {
 		assert snapshot.values.any(it.bits == '0x2a' && it.bytes == 8)
 		assert snapshot.values.any(it.bits == '0x28' && it.argument)
 		assert report.stopped_frames.any(it.location.function == 'caller' && it.values.any(it.bits == '0x28' && it.argument))
+
+		for function, expected in {
+			'completed_unspilled': '0x29'
+			'completed_load':      '0xfedcba9876543210'
+		} {
+			// The dereference column distinguishes the value load from a reload of its pointer.
+			results := bundle.ranges.filter(it.location.function == function
+				&& (it.location.ssa_opcode == 'xor'
+					|| (it.location.ssa_opcode == 'load' && it.location.column == 18)))
+			assert results.len == 1, function
+			result_range := results[0]
+			result_home := result_range.result_home or { panic('missing scratch result location') }
+			result_section := bundle.image.section(result_range.section) or { panic(err) }
+			result_start := result_section.address + result_range.start
+			before_result := bundle.run(ExecutionCase{}, recover_ssa: true, stop_at: result_start) or {
+				panic(err)
+			}
+			before_values := before_result.stopped_ssa or { panic(before_result.stopped_ssa_error) }
+			assert before_values.values.all(it.value != result_range.location.ssa_value)
+			after_result := bundle.run(ExecutionCase{},
+				recover_ssa: true
+				stop_at:     result_start +
+					u64(result_home.ready)
+			) or { panic(err) }
+			after_values := after_result.stopped_ssa or { panic(after_result.stopped_ssa_error) }
+			assert after_values.location.ssa_value == result_range.location.ssa_value
+			assert after_values.values.any(it.value == result_range.location.ssa_value
+				&& it.bits == expected && it.storage == 'result_register'
+				&& it.register == result_home.register), json2.encode(after_values)
+		}
 
 		plan := bundle.recovery_plan(false) or { panic(err) }
 		graph := bundle.read_ssa_graph() or { panic(err) }
@@ -460,5 +782,638 @@ fn test_gdb_recovers_a_live_result_and_arguments_at_a_requested_native_stop() {
 			assert sample.values[0].value == home.value
 			assert sample.values[0].bytes == width && sample.values[0].bits == bits
 		}
+	}
+}
+
+const stopped_transfer_fixture = 'module main
+
+struct Triple {
+	a u64
+	b u64
+	c u64
+}
+
+@[noinline]
+fn returning(value u64) u64 {
+	return value ^ 3
+}
+
+@[noinline]
+fn call_probe(value u64) u64 {
+	return returning(value) + 1
+}
+
+@[noinline]
+fn phi_probe(left u64, right u64, choose bool) u64 {
+	\$if arm64 {
+		asm arm64 {
+			nop
+		}
+	}
+	mut chosen := u64(0)
+	if choose {
+		println(left)
+		chosen = left
+	} else {
+		println(right)
+		chosen = right
+	}
+	return chosen ^ 8
+}
+
+@[noinline]
+fn copy_probe(dst &Triple, src &Triple) {
+	unsafe { *dst = *src }
+}
+
+fn main() {
+	assert call_probe(42) == 42
+	assert phi_probe(17, 37, true) == 25
+	assert phi_probe(17, 37, false) == 45
+	source := Triple{ a: 0x11, b: 0xfedcba9876543210, c: 0x55 }
+	mut destination := Triple{}
+	copy_probe(&destination, &source)
+	assert destination == source
+}
+'
+
+fn expect_completed_stop_value(bundle &Bundle, before PlacedRange, after PlacedRange, offset int, expected StoppedSsaValue) {
+	before_section := bundle.image.section(before.section) or { panic(err) }
+	before_stop := bundle.run(ExecutionCase{},
+		recover_ssa: true
+		stop_at:     before_section.address + before.start
+	) or { panic(err) }
+	assert before_stop.kind == 'stopped'
+	before_values := before_stop.stopped_ssa or { StoppedSsa{} }
+	assert before_values.values.all(it.value != expected.value), json2.encode(before_values)
+
+	after_section := bundle.image.section(after.section) or { panic(err) }
+	after_stop := bundle.run(ExecutionCase{},
+		recover_ssa: true
+		stop_at:     after_section.address + after.start + u64(offset)
+	) or { panic(err) }
+	assert after_stop.kind == 'stopped'
+	snapshot := after_stop.stopped_ssa or { panic(after_stop.stopped_ssa_error) }
+	assert snapshot.location.ssa_value == after.location.ssa_value
+	assert snapshot.evidence == 'debugger_at_stop'
+	observed := snapshot.values.filter(it.value == expected.value)
+	assert observed.len == 1, json2.encode(snapshot)
+	assert observed[0].bits == expected.bits && observed[0].bytes == expected.bytes
+	assert observed[0].storage == expected.storage && observed[0].register == expected.register
+}
+
+fn test_gdb_recovers_a_call_result_phi_copies_and_aggregate_load_at_machine_boundaries() {
+	compiler := os.getenv('VGUARD_TEST_COMPILER')
+	arch := $if amd64 { 'amd64' } $else $if arm64 { 'arm64' } $else { '' }
+	if compiler == '' || os.user_os() != 'linux' || arch == '' {
+		return
+	}
+	recovery_test_gdb() or { return }
+	dir := temp_directory() or { panic(err) }
+	defer { os.rmdir_all(dir) or {} }
+	source := os.join_path(dir, 'transfer.v')
+	os.write_file(source, stopped_transfer_fixture) or { panic(err) }
+	phi_inputs := {
+		'left':  '0x11'
+		'right': '0x25'
+	}
+	for prod in [false, true] {
+		path := build(BuildOptions{
+			source:   source
+			compiler: os.real_path(compiler)
+			backend:  arch
+			target:   'linux/' + arch
+			prod:     prod
+			args:     ['-gc', 'none']
+		}, os.join_path(dir, 'build-${prod}'), false, trace_ssa: true) or { panic(err) }
+		bundle := open_bundle(path) or { panic(err) }
+		graph := bundle.read_ssa_graph() or { panic(err) }
+		calls := bundle.ranges.filter(it.location.function == 'call_probe' && it.location.ssa_opcode == 'call')
+		assert calls.len == 1
+		call := calls[0]
+		offset := if arch == 'amd64' {
+			home := call.result_home or { panic('missing rax call result') }
+			home.ready
+		} else {
+			home := call.transfer_home or { panic('missing x0 call result') }
+			home.ready
+		}
+		expect_completed_stop_value(bundle, call, call, offset, StoppedSsaValue{
+			value:    call.location.ssa_value
+			bits:     '0x29'
+			bytes:    8
+			storage:  'result_register'
+			register: if arch == 'amd64' { 'rax' } else { 'x0' }
+		})
+
+		loads := bundle.ranges.filter(it.location.function == 'copy_probe' && it.aggregate_bytes == 24)
+		assert loads.len == 1
+		load := loads[0]
+		stores := graph.instructions.filter(it.function == 'copy_probe' && it.op == 'store'
+			&& it.operands[0].id == load.location.ssa_value)
+		assert stores.len == 1
+		ranges := bundle.ranges.filter(it.location.ssa_value == stores[0].id)
+		assert ranges.len == 1
+		expect_completed_stop_value(bundle, load, ranges[0], 0, StoppedSsaValue{
+			value:   load.location.ssa_value
+			bits:    '0x0000000000000055fedcba98765432100000000000000011'
+			bytes:   24
+			storage: 'frame_aggregate'
+		})
+		if prod {
+			transfers := bundle.ranges.filter(it.location.function == 'phi_probe' && it.transfer_home != none)
+			assert transfers.len == 2
+			for range in transfers {
+				home := range.transfer_home or { panic('missing phi transfer home') }
+				instruction := stopped_instruction(graph, range.location) or { panic(err) }
+				bits := phi_inputs[instruction.operands[1].text] or { panic('unexpected phi operand') }
+				expect_completed_stop_value(bundle, range, range, home.ready, StoppedSsaValue{
+					value:    home.value
+					bits:     bits
+					bytes:    8
+					storage:  'result_register'
+					register: if arch == 'amd64' { 'rax' } else { 'x8' }
+				})
+			}
+		}
+	}
+}
+
+fn test_native_prologue_uses_symbol_bounds_without_a_source_range() {
+	entry := NativeArgumentEntry{
+		ready:             20
+		register:          'x2'
+		next_register:     'x3'
+		aggregate_bytes:   16
+		preserve_register: true
+	}
+	bundle := Bundle{
+		manifest:         Manifest{ options: BuildOptions{ backend: 'arm64' } }
+		image:            Image{
+			format:   'elf'
+			sections: [Section{ index: 1, address: 0x1000, size: 64 }]
+			symbols:  {
+				'f': Symbol{ section: 1, address: 0x1008, size: 32 }
+			}
+		}
+		native_prologues: [NativePrologue{ function: 'f', symbol: 'f', end: 24 }]
+		native_homes:     [NativeValueHome{
+			function:          'f'
+			value:             7
+			frame_offset:      -32
+			snapshot_argument: true
+			argument_entry:    entry
+		}]
+	}
+	plan := bundle.recovery_plan(false) or { panic(err) }
+	assert bundle.match_range(1, 0x1c) == none
+	region := plan.region_at(0x101c) or { panic('missing prologue') }
+	assert region.prologue && region.end == 0x1020
+	assert plan.region_at(0x1020) == none
+	bits := '0x112233445566778899aabbccddeeff00'
+	frame := DebuggerValueFrame{ thread: 1, values: [DebuggerValue{ id: 7, bits: bits }] }
+	before := recover_prologue(frame, region, 16, plan.homes['f']).values
+	assert before.len == 1 && before[0].bytes == 16 && before[0].bits == bits
+	assert before[0].storage == 'incoming_register_pair' && before[0].register == 'x2'
+	assert before[0].argument && before[0].frame_offset == none
+	after := recover_prologue(frame, region, 20, plan.homes['f']).values
+	assert after.len == 1 && after[0].storage == 'frame_aggregate'
+	assert after[0].bits == bits && after[0].argument && after[0].frame_offset == ?int(-32)
+	assert_native_prologue_rejected(Bundle{
+		...bundle
+		native_prologues: [
+			NativePrologue{ function: 'f', symbol: 'f', end: 33 },
+		]
+	})
+}
+
+fn assert_native_prologue_rejected(bundle Bundle) {
+	bundle.recovery_plan(false) or {
+		assert err.msg().contains('invalid native prologue')
+		return
+	}
+	assert false
+}
+
+fn test_native_edge_recovery_uses_the_selected_successor_after_its_phi_definitions() {
+	branch := SsaInstruction{ id: 12, block: 1, function: 'f', op: 'br' }
+	graph := SsaGraph{
+		blocks:       [
+			SsaBlock{ id: 1, function: 'f', instructions: [12], successors: [2, 3] },
+			SsaBlock{ id: 2, function: 'f', instructions: [15, 16] },
+			SsaBlock{ id: 3, function: 'f', instructions: [19] },
+		]
+		instructions: [
+			branch,
+			SsaInstruction{ id: 15, block: 2, function: 'f', op: 'phi' },
+			SsaInstruction{ id: 16, block: 2, function: 'f', op: 'ret' },
+			SsaInstruction{ id: 19, block: 3, function: 'f', op: 'ret' },
+		]
+	}
+	left := edge_recovery_location(graph, branch, 2) or { panic(err) }
+	right := edge_recovery_location(graph, branch, 3) or { panic(err) }
+	assert left.ssa_value == 16 && right.ssa_value == 19
+	assert left.precision == 'native_edge_before_successor'
+}
+
+const stopped_abi_fixture = 'module main
+
+struct Pair {
+	lo u64
+	hi u64
+}
+
+struct Triple {
+	lo u64
+	mid u64
+	hi u64
+}
+
+@[noinline]
+fn inspect_abi(pair Pair, triple Triple, a u64, b u64, c u64, d u64, e u64, f u64, g u64, h u64, stack_pair Pair, stack_triple Triple) u64 {
+	return pair.lo + pair.hi + triple.lo + triple.mid + triple.hi + a + b + c + d + e + f + g + h +
+		stack_pair.lo + stack_pair.hi + stack_triple.lo + stack_triple.mid + stack_triple.hi
+}
+
+@[noinline]
+fn plus_one(v u64) u64 {
+	return v + 1
+}
+
+@[noinline]
+fn plus_two(v u64) u64 {
+	return v + 2
+}
+
+@[noinline]
+fn selected_edge(left u64, right u64, cond bool) u64 {
+	mut res := u64(0)
+	if cond {
+		res = plus_one(left)
+	} else {
+		res = plus_two(right)
+	}
+	return res ^ 7
+}
+
+fn main() {
+	answer := inspect_abi(Pair{0x1122, 0x3344}, Triple{0x5566, 0x7788, 0x99aa}, 1, 2, 3, 4, 5, 6, 7, 8,
+		Pair{0xbbcc, 0xddee}, Triple{0x1234, 0x3456, 0x5678})
+	assert answer == 0x3e1de
+	assert selected_edge(41, 64, true) == 45
+	assert selected_edge(41, 64, false) == 69
+}
+'
+
+fn test_gdb_reads_aggregate_arguments_without_runtime_probes() {
+	compiler := os.getenv('VGUARD_TEST_COMPILER')
+	arch := $if amd64 { 'amd64' } $else $if arm64 { 'arm64' } $else { '' }
+	if compiler == '' || os.user_os() != 'linux' || arch == '' {
+		return
+	}
+	recovery_test_gdb() or { return }
+	dir := temp_directory() or { panic(err) }
+	defer { os.rmdir_all(dir) or {} }
+	source := os.join_path(dir, 'aggregate_arguments.v')
+	os.write_file(source, stopped_abi_fixture) or { panic(err) }
+	for prod in [false, true] {
+		path := build(BuildOptions{
+			source:   source
+			compiler: os.real_path(compiler)
+			backend:  arch
+			target:   'linux/' + arch
+			prod:     prod
+			args:     ['-cc', 'clang', '-gc', 'none']
+		}, os.join_path(dir, 'build-${prod}'), false, trace_ssa: true) or { panic(err) }
+		bundle := open_bundle(path) or { panic(err) }
+		assert bundle.native_recovery.len == 0
+		entries := bundle.native_prologues.filter(it.function == 'inspect_abi')
+		assert entries.len == 1
+		symbol := bundle.image.symbols[entries[0].symbol] or { panic('no ABI test symbol') }
+		plan := bundle.recovery_plan(false) or { panic(err) }
+		homes := plan.homes['inspect_abi'].filter(it.snapshot_aggregate_bytes > 0)
+		assert homes.len == 4
+		first := homes[0].argument_entry or { panic('no ABI argument home') }
+		assert first.ready > 0 && first.ready < entries[0].end
+		for offset in [0, first.ready] {
+			address := symbol.address + u64(offset)
+			if _ := bundle.resolve_address(address) {
+				assert false, 'function prologue is outside the source map'
+			}
+			stop := bundle.run(ExecutionCase{}, recover_ssa: true, stop_at: address) or { panic(err) }
+			snapshot := stop.stopped_ssa or { panic(stop.stopped_ssa_error) }
+			assert snapshot.frame == 0 && snapshot.location.precision == 'function_prologue'
+			assert snapshot.evidence == 'debugger_at_stop'
+			assert snapshot.values.any(it.bits == '0x00000000000033440000000000001122' && it.argument)
+			assert snapshot.values.any(it.bits == '0x000000000000567800000000000034560000000000001234'
+				&& it.argument && it.storage == 'incoming_indirect_stack')
+			if offset == first.ready {
+				assert snapshot.values.any(it.value == homes[0].value && it.storage == 'frame_aggregate')
+			}
+		}
+		mapped_entry := symbol.address + u64(entries[0].end)
+		assert bundle.resolve_address(mapped_entry) or { panic(err) }.function == 'inspect_abi'
+		body_stop := bundle.run(ExecutionCase{}, recover_ssa: true, stop_at: mapped_entry) or {
+			panic(err)
+		}
+		body := body_stop.stopped_ssa or { panic(body_stop.stopped_ssa_error) }
+		assert body.frame == 0 && body.values.any(it.bits == '0x000000000000567800000000000034560000000000001234'
+			&& it.argument && it.storage == 'frame_aggregate')
+		edges := bundle.native_edges.filter(it.function == 'selected_edge')
+		for edge in edges {
+			// Edges out of the two arms may have been merged by optimization.
+			if edges.filter(it.value == edge.value).len != 2 {
+				continue
+			}
+			owner := bundle.image.symbols[edge.symbol] or { panic('no native edge symbol') }
+			stop := bundle.run(ExecutionCase{},
+				recover_ssa: true
+				stop_at:     owner.address + u64(edge.start)
+			) or { panic(err) }
+			snapshot := stop.stopped_ssa or { panic(stop.stopped_ssa_error) }
+			assert snapshot.frame == 0 && snapshot.evidence == 'debugger_at_stop'
+			if successor := snapshot.native_successor {
+				assert successor.location.precision == 'native_edge_before_successor'
+				assert successor.values.len > 0
+			} else {
+				assert snapshot.location.precision == 'native_edge_before_successor'
+			}
+		}
+	}
+}
+
+fn test_retention_gaps_do_not_replace_source_locations() {
+	bundle := Bundle{
+		manifest:         Manifest{ options: BuildOptions{ backend: 'amd64', retain_ssa: true } }
+		image:            Image{
+			format:   'elf'
+			sections: [Section{ index: 1, address: 0x1000, size: 0x100 }]
+			symbols:  {
+				'subject': Symbol{ section: 1, address: 0x1010, size: 0x30 }
+			}
+		}
+		ranges:           [
+			PlacedRange{
+				section:        1
+				start:          0x20
+				end:            0x25
+				function_start: 0x10
+				location:       Location{ function: 'subject', ssa_value: 9, ssa_opcode: 'add' }
+			},
+		]
+		native_homes:     [NativeValueHome{ function: 'subject', value: 7, snapshot_bytes: 8 }]
+		native_retention: [
+			NativeRetention{
+				function: 'subject'
+				symbol:   'subject'
+				start:    8
+				end:      48
+				slots:    [NativeRetainedSlot{ value: 7, bytes: 2, offset: -32 }]
+			},
+		]
+	}
+	plan := bundle.recovery_plan(false) or { panic(err) }
+	first := plan.region_at(0x1018) or { panic('expected a recovery-only range') }
+	assert first.retained_only && first.end == 0x1020
+	source := plan.region_at(0x1024) or { panic('expected the original source range') }
+	assert !source.retained_only
+	last := plan.region_at(0x103f) or { panic('expected the final recovery-only range') }
+	assert last.retained_only && last.start == 0x1025
+	assert plan.region_at(0x1040) == none
+	assert bundle.match_range(1, 0x18) == none
+	slots := plan.retention['subject'].slots
+	readings := DebuggerValueFrame{
+		retained: [
+			DebuggerValue{ id: 7, bits: '0x1234' },
+			DebuggerValue{ id: 7, bits: '0x11234' },
+			DebuggerValue{ id: 9, bits: '0x1234' },
+		]
+	}
+	values := read_retained_values(readings, slots)
+	assert values.len == 1
+	assert values[0].value == 7 && values[0].bits == '0x1234'
+	assert values[0].evidence == 'native_ssa_retained_definition'
+}
+
+const retained_frame_fixture = 'module main
+
+@[noinline]
+fn factor(value u64) u64 {
+	return value * 7 + 3
+}
+
+@[noinline]
+fn recursive(value u64, depth int) u64 {
+	intermediate := factor(value)
+	xored := intermediate ^ 11
+	if depth > 0 {
+		return recursive(value + 100, depth - 1) + xored
+	}
+	return factor(xored) + 5
+}
+
+@[noinline]
+fn revisit(value u64, warm bool) u64 {
+	if warm {
+		return factor(value)
+	}
+	return factor(value + 1000) + 5
+}
+
+fn main() {
+	assert recursive(5, 2) == 10801
+	assert revisit(1, true) == 10
+	assert revisit(2, false) == 7022
+}
+'
+
+fn test_gdb_retains_values_in_unmapped_and_recursive_frames() {
+	compiler := os.getenv('VGUARD_TEST_COMPILER')
+	arch := $if amd64 { 'amd64' } $else $if arm64 { 'arm64' } $else { '' }
+	if compiler == '' || os.user_os() != 'linux' || arch == '' {
+		return
+	}
+	gdb := recovery_test_gdb() or { return }
+	dir := temp_directory() or { panic(err) }
+	defer { os.rmdir_all(dir) or {} }
+	source := os.join_path(dir, 'retention.v')
+	os.write_file(source, retained_frame_fixture) or { panic(err) }
+	for prod in [false, true] {
+		built := build(BuildOptions{
+			source:     source
+			compiler:   os.real_path(compiler)
+			backend:    arch
+			target:     'linux/' + arch
+			prod:       prod
+			retain_ssa: true
+			args:       ['-cc', 'clang', '-gc', 'none']
+		}, os.join_path(dir, 'build-${prod}'), false) or { panic(err) }
+		bundle := open_bundle(built) or { panic(err) }
+		plan := bundle.recovery_plan(true) or { panic(err) }
+		assert bundle.native_recovery.len == 0
+		assert 'recursive' in plan.retention
+		calls := bundle.ranges.filter(it.location.function == 'recursive'
+			&& it.location.ssa_opcode == 'call')
+		assert calls.len == 3
+		first := calls[0]
+		last := calls[2]
+		section := bundle.image.section(last.section) or { panic(err) }
+		address := section.address + last.end
+		gap := plan.region_at(address) or { panic('missing recovery gap after leaf call') }
+		assert gap.retained_only
+		disassembly := capture(Command{
+			executable: gdb
+			args:       ['--nx', '--batch', '-iex', 'set auto-load off', '-ex',
+				'python print(" ".join(hex(i["addr"]) for i in gdb.selected_inferior().architecture().disassemble(${address}, ${gap.end - 1})))',
+				bundle.artifact]
+		}) or { panic(err) }
+		points := disassembly.stdout.trim_space().fields()
+		assert points.len >= 2, disassembly.stderr
+		for point in points {
+			pc := parse_address(point) or { panic(err) }
+			if _ := bundle.resolve_address(pc) {
+				assert false, 'retention must not add a source range'
+			}
+			report := bundle.run(ExecutionCase{}, stack: true, recover_ssa: true, stop_at: pc) or {
+				panic(err)
+			}
+			snapshot := report.stopped_ssa or { panic(report.stopped_ssa_error) }
+			assert snapshot.frame == 0
+			assert snapshot.location.precision == 'native_retained_frame'
+			assert snapshot.values.any(it.value == last.location.ssa_value && it.bits == '0x2716'
+				&& it.evidence == 'native_ssa_completed_definition')
+			assert snapshot.retained_values.any(it.value == first.location.ssa_value && it.bits == '0x59e')
+			callers := report.stopped_frames.filter(it.location.function == 'recursive')
+			assert callers.len >= 2
+			assert callers.any(it.retained_values.any(it.value == first.location.ssa_value && it.bits == '0x2e2'))
+			assert callers.any(it.retained_values.any(it.value == first.location.ssa_value && it.bits == '0x26'))
+		}
+		ordinary := bundle.run(ExecutionCase{},
+			recover_ssa: true
+			stop_at:     section.address + last.start
+		) or { panic(err) }
+		body := ordinary.stopped_ssa or { panic(ordinary.stopped_ssa_error) }
+		assert body.frame == 0 && body.location.ssa_value == last.location.ssa_value
+		assert body.values.all(it.value != first.location.ssa_value)
+		assert body.retained_values.any(it.value == first.location.ssa_value && it.bits == '0x59e')
+		returns := bundle.ranges.filter(it.location.function == 'recursive'
+			&& it.location.ssa_opcode == 'ret' && it.start > last.start)
+		assert returns.len > 0
+		returned := returns[0]
+		restore := section.address + returned.start + u64(returned.recovery_prefix)
+		instructions := capture(Command{
+			executable: gdb
+			args:       ['--nx', '--batch', '-ex',
+				'python print(hex(gdb.selected_inferior().architecture().disassemble(${restore}, ${section.address + returned.end - 1})[-1]["addr"]))',
+				bundle.artifact]
+		}) or { panic(err) }
+		ret := parse_address(instructions.stdout.trim_space()) or { panic(instructions.stderr) }
+		assert ret > restore
+		at_return := bundle.run(ExecutionCase{}, recover_ssa: true, stop_at: ret) or { panic(err) }
+		assert at_return.kind == 'stopped' && at_return.address == hex_address(ret)
+		epilogue := at_return.stopped_ssa or { panic(at_return.stopped_ssa_error) }
+		assert epilogue.frame == 0
+		epilogue_evidence := if returned.retired_fp > 0 {
+			'native_ssa_retained_after_teardown'
+		} else {
+			'native_ssa_retained_before_teardown'
+		}
+		assert epilogue.retained_values.any(it.value == first.location.ssa_value && it.bits == '0x59e'
+			&& it.evidence == epilogue_evidence)
+		warm := bundle.ranges.filter(it.location.function == 'revisit' && it.location.ssa_opcode == 'call')
+		assert warm.len == 2
+		cold := warm[1]
+		cold_section := bundle.image.section(cold.section) or { panic(err) }
+		stop := bundle.run(ExecutionCase{},
+			recover_ssa: true
+			stop_at:     cold_section.address + cold.end
+		) or {
+			panic(err)
+		}
+		snapshot := stop.stopped_ssa or { panic(stop.stopped_ssa_error) }
+		assert snapshot.retained_values.any(it.argument && it.bits == '0x2')
+		assert snapshot.retained_values.all(it.value != warm[0].location.ssa_value)
+	}
+}
+
+fn test_gdb_retains_large_frames_and_full_aggregate_payloads() {
+	compiler := os.getenv('VGUARD_TEST_COMPILER')
+	arch := $if amd64 { 'amd64' } $else $if arm64 { 'arm64' } $else { '' }
+	if compiler == '' || os.user_os() != 'linux' || arch == '' {
+		return
+	}
+	recovery_test_gdb() or { return }
+	dir := temp_directory() or { panic(err) }
+	defer { os.rmdir_all(dir) or {} }
+	source := os.join_path(dir, 'wide_retention.v')
+	mut code := 'module main
+struct Payload {
+	x u64
+	y u64
+	z u64
+}
+@[noinline]
+fn bump(x u64) u64 {
+	return x + 3
+}
+@[noinline]
+fn read_payload(source &Payload) Payload {
+	return unsafe { *source }
+}
+@[noinline]
+fn retain_many(first u64, payload Payload) u64 {
+	v0 := first
+'
+	for n in 1 .. 601 {
+		code += '\tv${n} := bump(v${n - 1})\n'
+	}
+	code += '\treturn v600 + payload.x + payload.y + payload.z
+}
+fn main() {
+	payload := Payload{0x11, 0x22, 0x33}
+	assert retain_many(5, read_payload(&payload)) == 1907
+}
+'
+	os.write_file(source, code) or { panic(err) }
+	for prod in [false, true] {
+		built := build(BuildOptions{
+			source:     source
+			compiler:   os.real_path(compiler)
+			backend:    arch
+			target:     'linux/' + arch
+			prod:       prod
+			retain_ssa: true
+			args:       ['-cc', 'clang', '-gc', 'none']
+		}, os.join_path(dir, 'build-${prod}'), false) or { panic(err) }
+		bundle := open_bundle(built) or { panic(err) }
+		plain := bundle.run(ExecutionCase{}) or { panic(err) }
+		assert plain.kind == 'exited' && plain.outcome.exit_code == 0, plain.outcome.stderr
+		calls := bundle.ranges.filter(it.location.function == 'retain_many'
+			&& it.location.ssa_opcode == 'call')
+		assert calls.len == 600
+		last := calls.last().location.ssa_value
+		returned := bundle.ranges.filter(it.location.function == 'retain_many'
+			&& it.retired_fp > 0).first()
+		section := bundle.image.section(returned.section) or { panic(err) }
+		report := bundle.run(ExecutionCase{},
+			recover_ssa: true
+			stop_at:     section.address + returned.start + u64(returned.retired_fp)
+		) or { panic(err) }
+		snapshot := report.stopped_ssa or { panic(report.stopped_ssa_error) }
+		assert snapshot.frame == 0
+		assert snapshot.retained_values.len >= 600 && !snapshot.retained_truncated
+		assert snapshot.retained_values.any(it.value == last && it.bits == '0x70d'
+			&& it.evidence == 'native_ssa_retained_after_teardown')
+		expected := '0x000000000000003300000000000000220000000000000011'
+		assert snapshot.retained_values.any(it.argument && it.bytes == 24 && it.bits == expected)
+		copy := bundle.ranges.filter(it.location.function == 'read_payload' && it.retired_fp > 0).first()
+		copy_section := bundle.image.section(copy.section) or { panic(err) }
+		loaded := bundle.run(ExecutionCase{},
+			recover_ssa: true
+			stop_at:     copy_section.address + copy.start + u64(copy.retired_fp)
+		) or { panic(err) }
+		copied := loaded.stopped_ssa or { panic(loaded.stopped_ssa_error) }
+		assert copied.frame == 0
+		assert copied.retained_values.any(!it.argument && it.bytes == 24 && it.bits == expected)
 	}
 }

@@ -73,6 +73,17 @@ fn main() {
 		'literal-spin' { for (true) {} }
 		'constant-spin' { for !false && (true != false) {} }
 		'short-circuit-spin' { for true || unexpected_condition() {} }
+		'integer-spin' { for (-3 < 1) && (4 != 5) {} }
+		'integer-branches' {
+			for 0 <= 1 {
+				if 4 > 5 { break }
+				if (-4) >= -5 { continue }
+			}
+		}
+		'integer-finite' {
+			for 3 < 2 { unexpected_condition() }
+			eprintln('left through integer guard')
+		}
 		'continue-spin' { for { continue } }
 		'literal-continue' { for true { continue } }
 		'constant-branches' {
@@ -220,6 +231,9 @@ fn exclusive_writer(mut rw sync.RwMutex, mut mutex sync.Mutex, ready chan bool, 
 		'literal-spin':        'infinite_loop'
 		'constant-spin':       'infinite_loop'
 		'short-circuit-spin':  'infinite_loop'
+		'integer-spin':        'infinite_loop'
+		'integer-branches':    'infinite_loop'
+		'integer-finite':      'exited'
 		'continue-spin':       'infinite_loop'
 		'literal-continue':    'infinite_loop'
 		'constant-branches':   'infinite_loop'
@@ -259,17 +273,20 @@ fn exclusive_writer(mut rw sync.RwMutex, mut mutex sync.Mutex, ready chan bool, 
 			} else {
 				'unconditional_continue_loop'
 			}
-		} else if mode in ['constant-spin', 'short-circuit-spin'] {
+		} else if mode in ['constant-spin', 'short-circuit-spin', 'integer-spin'] {
 			finding := report.hang or { panic('missing constant loop entry') }
 			assert finding.evidence == 'instrumented_loop_entry'
 			assert finding.kind == 'empty_constant_true_loop'
 			assert report.outcome.stderr == ''
-		} else if mode in ['constant-branches', 'constant-else'] {
+		} else if mode in ['constant-branches', 'constant-else', 'integer-branches'] {
 			finding := report.hang or { panic('missing loop entry with constant control flow') }
 			assert finding.kind == 'constant_control_loop'
 			assert finding.evidence == 'instrumented_loop_entry'
 			assert finding.proof_evidence == 'compiler_static_control_flow'
 			assert report.outcome.stderr == ''
+		} else if mode == 'integer-finite' {
+			assert report.hang == none
+			assert report.outcome.stderr == 'left through integer guard\n'
 		} else if mode in ['reachable-break', 'labeled-break'] {
 			assert report.hang == none
 			assert report.outcome.stderr == if mode == 'reachable-break' {

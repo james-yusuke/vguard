@@ -203,20 +203,46 @@ fn (bundle &Bundle) run_debugger(scenario ExecutionCase, options RunOptions) !Di
 	} else {
 		[]string{}
 	}
-	plan := if options.recover_ssa {
-		?RecoveryPlan(bundle.recovery_plan(options.stack)!)
+	mut plan := if options.recover_ssa {
+		recovery_plan := bundle.recovery_plan(options.stack)!
+		?RecoveryPlan(RecoveryPlan{ ...recovery_plan, unmapped_caller: bundle.native_recovery.len > 0 || bundle.native_retention.len > 0 })
 	} else {
 		?RecoveryPlan(none)
 	}
 	mut stop_anchor := u64(0)
+	mut epilogue_entry := ?u64(none)
+	mut advance_commands := []string{}
 	mut debugger_commands := if recovery_plan := plan {
+		mut capture_plan := recovery_plan
 		if address := options.stop_at {
-			region := recovery_plan.region_at(address) or {
-				return error('--at must identify native code covered by the executable source map')
+			if region := recovery_plan.region_at(address) {
+				stop_anchor = region.start
+				entry := region.start + u64(region.recovery_prefix)
+				if region.ends_frame && region.retired_fp == 0 && address > entry
+					&& region.function in recovery_plan.retention {
+					frame := recovery_plan.retention[region.function]
+					if entry >= frame.start && address < frame.end {
+						epilogue_entry = entry
+					}
+				}
+			} else {
+				stop_anchor = bundle.image.unmapped_function_anchor(address) or {
+					return error('--at must identify a mapped range or a sized executable ELF function')
+				}
+				capture_plan = RecoveryPlan{ ...recovery_plan, unmapped_caller: true }
+				plan = capture_plan
 			}
-			stop_anchor = region.start
 		}
-		prepare_gdb_recovery(recovery_plan, work)!
+		commands := prepare_gdb_recovery(capture_plan, work)!
+		if entry := epilogue_entry {
+			address := options.stop_at or { return error('missing epilogue stop address') }
+			advance_commands = ['-ex',
+				'python vguard_epilogue = (${hex_address(entry)}, ${hex_address(address)})']
+			advance_commands << commands
+			['-ex', 'python write_recovery_snapshot(plan, vguard_epilogue_sample)']
+		} else {
+			commands.clone()
+		}
 	} else {
 		[]string{}
 	}
@@ -228,7 +254,13 @@ fn (bundle &Bundle) run_debugger(scenario ExecutionCase, options RunOptions) !Di
 	}
 	result, stop := if os.user_os() == 'linux' {
 		run_gdb(program, bundle.artifact, debug_case, input, stdout, stderr, options.stack, registers,
-			options.stop_at, stop_anchor, debugger_commands)!
+			GdbStopPlan{
+				address:        options.stop_at
+				anchor:         stop_anchor
+				epilogue_entry: epilogue_entry
+				advance:        advance_commands
+				recovery:       debugger_commands
+			})!
 	} else {
 		run_lldb(program, bundle.artifact, debug_case, input, stdout, stderr, options.stack, registers)!
 	}
@@ -448,7 +480,15 @@ fn shell_argument(value string) !string {
 	return "'" + value.replace("'", "'\\''") + "'"
 }
 
-fn run_gdb(program string, artifact string, scenario ExecutionCase, input string, stdout string, stderr string, stack bool, registers []string, stop_at ?u64, stop_anchor u64, recovery []string) !(Outcome, NativeStop) {
+struct GdbStopPlan {
+	address        ?u64
+	anchor         u64
+	epilogue_entry ?u64
+	advance        []string
+	recovery       []string
+}
+
+fn run_gdb(program string, artifact string, scenario ExecutionCase, input string, stdout string, stderr string, stack bool, registers []string, plan GdbStopPlan) !(Outcome, NativeStop) {
 	path := executable('gdb')!
 	mut run_command := 'run'
 	for arg in scenario.argv {
@@ -458,27 +498,30 @@ fn run_gdb(program string, artifact string, scenario ExecutionCase, input string
 		shell_argument(stderr)!
 	mut args := ['--nx', '--batch', '-iex', 'set auto-load off', '-iex', 'set debuginfod enabled off',
 		'-ex', 'set disable-randomization off']
-	if address := stop_at {
+	if address := plan.address {
 		pc := hex_address(address)
 		check := [
 			'try:',
 			'    architecture = gdb.selected_inferior().architecture()',
-			'    instructions = architecture.disassemble(${hex_address(stop_anchor)}, ${pc})',
+			'    instructions = architecture.disassemble(${hex_address(plan.anchor)}, ${pc})',
 			'except gdb.error:',
 			'    instructions = []',
 			'if not any(i["addr"] == ${pc} for i in instructions):',
 			'    gdb.write("VGUARD_INVALID_STOP\\n")',
 			'    gdb.execute("quit 2")',
 		].join('\n')
-		args << ['-ex', 'python exec(${json2.encode(check)})', '-ex', 'break *${pc}']
+		breakpoint := plan.epilogue_entry or { address }
+		args << ['-ex', 'python exec(${json2.encode(check)})', '-ex',
+			'break *${hex_address(breakpoint)}']
 	}
-	args << ['-ex', run_command, '-ex', 'printf "VGUARD_PC %p\\n", $pc', '-ex', 'info proc mappings',
-		'-ex', 'bt']
+	args << ['-ex', run_command]
+	args << plan.advance
+	args << ['-ex', 'printf "VGUARD_PC %p\\n", $pc', '-ex', 'info proc mappings', '-ex', 'bt']
 	if registers.len > 0 {
 		args << ['-ex', 'echo \\nVGUARD_REGISTERS_BEGIN\\n', '-ex',
 			'info registers ' + registers.join(' '), '-ex', 'echo \\nVGUARD_REGISTERS_END\\n']
 	}
-	args << recovery
+	args << plan.recovery
 	if stack {
 		args << ['-ex', 'set print frame-arguments all', '-ex', 'echo \\nVGUARD_STACK_BEGIN\\n',
 			'-ex', 'thread apply all backtrace']
@@ -491,7 +534,7 @@ fn run_gdb(program string, artifact string, scenario ExecutionCase, input string
 		cwd:        scenario.cwd
 		timeout_ms: scenario.timeout_ms
 	})!
-	if stop_at != none && result.stdout.split_into_lines().contains('VGUARD_INVALID_STOP') {
+	if plan.address != none && result.stdout.split_into_lines().contains('VGUARD_INVALID_STOP') {
 		return error('--at must identify a machine instruction boundary')
 	}
 	primary, backtrace := if stack {
@@ -503,7 +546,11 @@ fn run_gdb(program string, artifact string, scenario ExecutionCase, input string
 	return result, NativeStop{
 		...stop
 		stack_trace:       backtrace
-		breakpoint:        stop_at != none && primary.split_into_lines().any(it.starts_with('Breakpoint 1,') || it.contains('hit Breakpoint 1,'))
+		breakpoint:        if plan.epilogue_entry != none {
+			primary.split_into_lines().contains('VGUARD_STEPPED_STOP')
+		} else {
+			plan.address != none && primary.split_into_lines().any(it.starts_with('Breakpoint 1,') || it.contains('hit Breakpoint 1,'))
+		}
 		register_snapshot: debugger_register_snapshot(primary, '\nVGUARD_REGISTERS_BEGIN\n',
 			'\nVGUARD_REGISTERS_END\n', 'gdb', registers)
 	}
