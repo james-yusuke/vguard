@@ -9,6 +9,9 @@ const invalid_command = 'expected a command and input path. See vguard --help'
 
 const usage = 'VGuard traces V binary failures to their source.
 
+  vguard check <file-or-directory> [--mode <crash|ssa|memory|hang|trace>] [-- <program arguments>]
+  vguard check --help
+
   vguard build <file-or-directory> --v <compiler> --backend <backend> --target <os/arch>
                --out <new-directory> [--prod] [--trace-build] [--trace-ssa] [--trace-runtime] [--trace-hangs] [--memory]
                [--retain-ssa] [--wasm-heap] [--object | --hot-fn <symbol>] [--ssa-function <LLVM symbols>] [--v-arg <arg>]...
@@ -41,6 +44,7 @@ fn parse_options(command string, args []string) !Arguments {
 		'build' {
 			['--v', '--backend', '--target', '--out', '--hot-fn', '--v-arg', '--ssa-function']
 		}
+		'check' { ['--mode', '--v', '--out', '--case', '--at', '--timeout-ms', '--v-arg'] }
 		'resolve' { ['--address', '--pc', '--load-base', '--offset', '--section'] }
 		'compare' { ['--case', '--reference'] }
 		'minimize' { ['--case', '--reference', '--out', '--attempts'] }
@@ -57,6 +61,7 @@ fn parse_options(command string, args []string) !Arguments {
 			['--prod', '--object', '--memory', '--trace-build', '--trace-ssa', '--trace-hangs',
 				'--trace-runtime', '--retain-ssa', '--wasm-heap']
 		}
+		'check' { ['--json', '--prod'] }
 		'resolve' { ['--json', '--machine'] }
 		'run' {
 			['--json', '--ssa', '--dataflow', '--machine', '--stack', '--hangs', '--runtime-ssa',
@@ -135,7 +140,7 @@ fn parse_options(command string, args []string) !Arguments {
 	if switches['--recover-ssa'] && (switches['--ssa'] || switches['--hangs'] || '--fuel' in values) {
 		return error('--recover-ssa requires a debugger with terminal or JSON output')
 	}
-	if '--at' in values && !switches['--recover-ssa'] {
+	if command == 'run' && '--at' in values && !switches['--recover-ssa'] {
 		return error('--at requires --recover-ssa')
 	}
 	if switches['--ssa-diff'] && '--reference' !in values {
@@ -251,6 +256,9 @@ fn cli(argv []string) !int {
 	if argv.len == 0 || argv[0] in ['-h', '--help', 'help'] {
 		print(usage)
 		return 0
+	}
+	if argv[0] == 'check' {
+		return check_cli(argv[1..])
 	}
 	if argv.len < 2 || argv[0] !in ['build', 'resolve', 'run', 'compare', 'record', 'replay', 'regress',
 		'minimize', 'verify-ssa'] {
@@ -442,52 +450,7 @@ fn cli(argv []string) !int {
 		return 0
 	}
 	if command == 'run' {
-		fuel := if '--fuel' in opts.values {
-			parse_fuel(opts.require('--fuel')!)!
-		} else {
-			u64(0)
-		}
-		mut report := bundle.run(scenario,
-			stack:       opts.switches['--stack']
-			fuel:        fuel
-			machine:     opts.switches['--machine']
-			hangs:       opts.switches['--hangs']
-			runtime_ssa: opts.switches['--runtime-ssa']
-			recover_ssa: opts.switches['--recover-ssa']
-			stop_at:     if '--at' in opts.values {
-				?u64(parse_address(opts.require('--at')!)!)
-			} else {
-				none
-			}
-		)!
-		if opts.switches['--dataflow'] {
-			report = bundle.with_dataflow(report)
-		}
-		if opts.switches['--machine'] {
-			report = bundle.with_machine_diagnosis(report)
-		}
-		if as_json {
-			println(json2.encode(report))
-		} else if opts.switches['--ssa'] {
-			eprint(report.outcome.stdout)
-			eprint(report.outcome.stderr)
-			print(bundle.format_ssa_diagnosis(report))
-		} else {
-			print(report.outcome.stdout)
-			if report.outcome.stdout != '' && !report.outcome.stdout.ends_with('\n') {
-				println('')
-			}
-			eprint(report.outcome.stderr)
-			print(bundle.format_diagnosis(report))
-		}
-		return match report.kind {
-			'stopped' { 0 }
-			'crash', 'memory_error' { 1 }
-			'exited' {
-				if report.outcome.exit_code == 0 { 0 } else { 1 }
-			}
-			else { 2 }
-		}
+		return run_cli(bundle, scenario, opts)
 	}
 	mut report := Comparison{}
 	if '--reference' in opts.values {
@@ -523,6 +486,55 @@ fn cli(argv []string) !int {
 	}
 }
 
+fn run_cli(bundle Bundle, scenario ExecutionCase, opts Arguments) !int {
+	fuel := if '--fuel' in opts.values {
+		parse_fuel(opts.require('--fuel')!)!
+	} else {
+		u64(0)
+	}
+	mut report := bundle.run(scenario,
+		stack:       opts.switches['--stack']
+		fuel:        fuel
+		machine:     opts.switches['--machine']
+		hangs:       opts.switches['--hangs']
+		runtime_ssa: opts.switches['--runtime-ssa']
+		recover_ssa: opts.switches['--recover-ssa']
+		stop_at:     if '--at' in opts.values {
+			?u64(parse_address(opts.require('--at')!)!)
+		} else {
+			none
+		}
+	)!
+	if opts.switches['--dataflow'] {
+		report = bundle.with_dataflow(report)
+	}
+	if opts.switches['--machine'] {
+		report = bundle.with_machine_diagnosis(report)
+	}
+	if opts.switches['--json'] {
+		println(json2.encode(report))
+	} else if opts.switches['--ssa'] {
+		eprint(report.outcome.stdout)
+		eprint(report.outcome.stderr)
+		print(bundle.format_ssa_diagnosis(report))
+	} else {
+		print(report.outcome.stdout)
+		if report.outcome.stdout != '' && !report.outcome.stdout.ends_with('\n') {
+			println('')
+		}
+		eprint(report.outcome.stderr)
+		print(bundle.format_diagnosis(report))
+	}
+	return match report.kind {
+		'stopped' { 0 }
+		'crash', 'memory_error' { 1 }
+		'exited' {
+			if report.outcome.exit_code == 0 { 0 } else { 1 }
+		}
+		else { 2 }
+	}
+}
+
 fn parse_fuel(value string) !u64 {
 	if value == '' || !value.bytes().all(it >= `0` && it <= `9`) {
 		return error('--fuel expects a positive decimal integer')
@@ -539,7 +551,12 @@ fn parse_fuel(value string) !u64 {
 fn main() {
 	args := os.args[1..]
 	code := cli(args) or {
-		if '--json' in args {
+		options := if args.len > 0 && args[0] == 'check' {
+			args[..check_option_end(args)]
+		} else {
+			args
+		}
+		if '--json' in options {
 			println(json2.encode({
 				'kind':   'error'
 				'reason': err.msg()

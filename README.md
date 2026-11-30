@@ -58,6 +58,31 @@ The WebAssembly reference build uses Emscripten's `emcc`. Pass
 
 ## Usage
 
+### Run a quick check
+
+`check` builds and diagnoses a V source file or directory in one step. It uses the host target and looks for a patched compiler in `--v`, `VGUARD_V`, `v-vguard` on `PATH`, then `v` on `PATH`.
+
+```sh
+export VGUARD_V="$(cd ../v && pwd)/v"
+./vguard check ./app.v
+./vguard check ./app.v --mode memory
+./vguard check ./app.v --mode ssa
+./vguard check ./app.v --mode hang --timeout-ms 2000
+./vguard check ./app.v --mode trace -- --config settings.json
+```
+
+| Mode | Diagnosis |
+|---|---|
+| `crash` (default) | Source location and stack from a C build |
+| `ssa` | Native SSA values, dependencies, machine code, and stack on Linux |
+| `memory` | Clang sanitizers on a C build on Linux or macOS ARM64 |
+| `hang` | Deadlock and loop diagnostics on Linux and macOS |
+| `trace` | Observed native SSA values, branches, and memory dependencies |
+
+Use `--case` for an existing case file. Arguments after `--` override its `argv` and preserve other case inputs. `check` saves the build in a unique temporary directory by default. It reports the reusable `build.json` path on stderr. Use `--out` to pick a new directory and `--json` for machine-readable output. In `ssa` mode, use `--at` to stop at a known linked instruction address.
+
+### Build and diagnose separately
+
 Run VGuard without arguments to list the commands. Pass a V file or directory to `build`, then
 pass the generated `build.json` to `run` or `compare`. You can use `v run .` in place
 of `./vguard`.
@@ -614,6 +639,9 @@ allocators without ASan support, and accesses that remain inside a valid allocat
 detection. Use-after-free detection also depends on the allocator's quarantine and reuse.
 
 ## Diagnostic coverage
+
+The [implementation status](README-JA.md#実装状況) lists completed features, partial coverage,
+and the pending full-suite rerun for the current companion patch.
 
 - Direct ELF generation covers Linux/amd64 and Linux/arm64. Direct Mach-O generation covers
   macOS/arm64. Use `--object` for object files and `--hot-fn <symbol>` for raw arm64 code.
