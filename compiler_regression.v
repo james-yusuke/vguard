@@ -11,6 +11,7 @@ struct RegressionCompiler {
 struct CompilerRegressionSeries {
 	build     BuildOptions
 	compilers []RegressionCompiler
+	strategy  string @[omitempty]
 }
 
 struct CompilerRegressionProbe {
@@ -31,6 +32,9 @@ fn load_compiler_regression(path string) !CompilerRegressionSeries {
 		return error('compiler regression series exceeds the input limit')
 	}
 	series := json2.decode[CompilerRegressionSeries](os.read_file(path)!)!
+	if series.strategy !in ['', 'bisect', 'ordered'] {
+		return error('compiler regression strategy must be bisect or ordered')
+	}
 	root := os.dir(os.abs_path(path))
 	if series.compilers.len < 2 || series.build.memory || series.build.trace_runtime
 		|| series.build.trace_hangs || series.build.hot_fn != '' || series.build.object
@@ -49,6 +53,7 @@ fn load_compiler_regression(path string) !CompilerRegressionSeries {
 	return CompilerRegressionSeries{
 		build:     BuildOptions{ ...series.build, source: compiler_regression_path(root, series.build.source)! }
 		compilers: compilers
+		strategy:  series.strategy
 	}
 }
 
@@ -97,14 +102,19 @@ fn find_compiler_regression(series CompilerRegressionSeries, scenario ExecutionC
 	defer { os.rmdir_all(work) or {} }
 	source_hash := source_digest(series.build.source, work)!
 	baseline := probe_compiler_regression(series, 0, scenario, work, source_hash, options)!
+	ordered := series.strategy == 'ordered'
 	initial := RegressionReport{
 		evidence:   if options.include_exits {
 			'ordered_repeated_output_and_exit_status'
 		} else {
 			'ordered_repeated_output'
 		}
-		method:     'compiler_bisection'
-		assumption: 'the tested behavior changes once in the supplied compiler order'
+		method:     if ordered { 'compiler_ordered_scan' } else { 'compiler_bisection' }
+		assumption: if ordered {
+			''
+		} else {
+			'the tested behavior changes once in the supplied compiler order'
+		}
 		baseline:   baseline.sample.label
 		samples:    [baseline.sample]
 	}
@@ -113,7 +123,7 @@ fn find_compiler_regression(series CompilerRegressionSeries, scenario ExecutionC
 	}
 	mut lo := 0
 	mut hi := series.compilers.len - 1
-	mut pending := hi
+	mut pending := if ordered { 1 } else { hi }
 	mut differences := Outcome{}
 	mut samples := [RegressionSample{ ...baseline.sample, result: 'baseline' }]
 	for {
@@ -133,6 +143,11 @@ fn find_compiler_regression(series CompilerRegressionSeries, scenario ExecutionC
 		}
 		if matches && pending == series.compilers.len - 1 {
 			return RegressionReport{ ...initial, kind: 'unchanged', last_matching: probe.sample.label, samples: samples }
+		}
+		if ordered && matches {
+			lo = pending
+			pending++
+			continue
 		}
 		if matches {
 			lo = pending

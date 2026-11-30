@@ -1,5 +1,6 @@
 module main
 
+import json2
 import os
 
 fn test_wasi_stdio_reexecutes_recorded_input_from_the_bundled_artifact() {
@@ -178,7 +179,7 @@ fn test_compiler_series_rebuilds_and_bisects_repeatable_output_changes() {
 		os.chmod(path, 0o755) or { panic(err) }
 		versions << RegressionCompiler{ label: i.str(), path: path }
 	}
-	result := find_compiler_regression(CompilerRegressionSeries{
+	series := CompilerRegressionSeries{
 		build:     BuildOptions{
 			source:  source
 			backend: 'c'
@@ -186,9 +187,24 @@ fn test_compiler_series_rebuilds_and_bisects_repeatable_output_changes() {
 			args:    ['-cc', 'clang', '-gc', 'none']
 		}
 		compilers: versions
-	}, ExecutionCase{}) or { panic(err) }
+	}
+	result := find_compiler_regression(series, ExecutionCase{}) or { panic(err) }
 	assert result.kind == 'changed', result.reason
 	assert result.first_changed == '3' && result.last_matching == '2'
 	assert result.method == 'compiler_bisection' && result.assumption != ''
 	assert result.samples.len == 4 && result.samples.all(it.runs == 2)
+
+	// An endpoint can match the baseline after an intermediate regression.
+	config := os.join_path(dir, 'ordered.json')
+	os.write_file(config, json2.encode(CompilerRegressionSeries{
+		...series
+		strategy:  'ordered'
+		compilers: [versions[0], versions[1], versions[3], versions[2]]
+	})) or { panic(err) }
+	ordered := load_compiler_regression(config) or { panic(err) }
+	scan := find_compiler_regression(ordered, ExecutionCase{}) or { panic(err) }
+	assert scan.kind == 'changed', scan.reason
+	assert scan.first_changed == '3' && scan.last_matching == '1'
+	assert scan.method == 'compiler_ordered_scan' && scan.assumption == ''
+	assert scan.samples.map(it.label) == ['0', '1', '3'] && scan.samples.all(it.runs == 2)
 }
