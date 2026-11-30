@@ -77,6 +77,15 @@ jobs:
           path: target-v
           persist-credentials: false
 
+      - name: Check out TinyCC for macOS FastC builds
+        if: matrix.target == 'macos/arm64'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: vlang/tccbin
+          ref: 69ba759bc4ec12bff4098828b5464e99bd29954a
+          path: target-v/thirdparty/tcc
+          persist-credentials: false
+
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -111,11 +120,13 @@ jobs:
               -prealloc -nocache -o ./v-vguard cmd/v
           )
 
-      - name: Prepare the Linux arm64 runtime object
+      - name: Prepare the Linux arm64 runtime objects
         if: matrix.target == 'linux/arm64'
         working-directory: target-v
-        # The pinned native linker uses this os module object as a link input.
-        run: clang -fPIC -c vlib/os/execute_capture_nix.c -o vlib/os/execute_capture_nix.o
+        # The pinned native linker expects these module objects as link inputs.
+        run: |
+          clang -fPIC -c vlib/os/execute_capture_nix.c -o vlib/os/execute_capture_nix.o
+          clang -fPIC -pthread -c vlib/sync/thread_helper.c -o vlib/sync/thread_helper.o
 
       - name: Check formatting and run tests
         env:

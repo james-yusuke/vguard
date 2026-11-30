@@ -233,7 +233,7 @@ fn observe_wasm_arithmetic(bundle Bundle, scenario ExecutionCase) !FailureObserv
 	location := report.location or { return error('the arithmetic trap has no V source mapping') }
 	if report.kind != 'crash' || location.precision == 'caller_frame'
 		|| location.ssa_opcode !in ['sdiv', 'udiv', 'srem', 'urem']
-		|| os.real_path(location.file) != bundle.manifest.options.source {
+		|| os.real_path(location.file) != os.real_path(bundle.manifest.options.source) {
 		return error('the arithmetic trap did not originate at a mapped integer operation in the input file')
 	}
 	source := os.read_lines(location.file)!
