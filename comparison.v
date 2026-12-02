@@ -98,7 +98,7 @@ fn validate_comparison_inputs(bundle Bundle) ! {
 	if digest(os.read_bytes(options.compiler)!) != bundle.manifest.compiler_sha256 {
 		return error('the V compiler used for this build has changed')
 	}
-	if source_digest(options.source, os.dir(bundle.artifact))! != bundle.manifest.source_sha256 {
+	if !bundle.manifest.source_matches(os.dir(bundle.artifact))! {
 		return error('the V source has changed since the build')
 	}
 }
@@ -159,8 +159,7 @@ fn compare_recorded(bundle Bundle, reference Bundle, scenario ExecutionCase) !Co
 	if initial.kind != 'different' {
 		return initial
 	}
-	if bundle.manifest.source_sha256 != reference.manifest.source_sha256
-		|| bundle.manifest.options.source != reference.manifest.options.source {
+	if !same_recorded_source(bundle.manifest, reference.manifest) {
 		return Comparison{ ...initial, location_error: 'checkpoint comparison requires the same recorded source' }
 	}
 	for item in [bundle, reference] {

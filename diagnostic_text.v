@@ -10,10 +10,10 @@ fn (bundle &Bundle) diagnostic_source_error() string {
 	if expected == '' {
 		return ''
 	}
-	actual := source_digest(bundle.manifest.options.source, os.dir(bundle.ssa_path)) or {
+	matches := bundle.manifest.source_matches(os.dir(bundle.artifact)) or {
 		return 'the source used for this build is unavailable'
 	}
-	return if actual != expected { 'the source has changed since the build' } else { '' }
+	return if matches { '' } else { 'the source has changed since the build' }
 }
 
 fn diagnostic_path(file string) string {

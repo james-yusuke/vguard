@@ -3,9 +3,8 @@ module main
 import json2
 import os
 
-struct LineReduction {
-	source   string
-	lines    int
+struct LineReduction[T] {
+	lines    []T
 	attempts int
 	complete bool
 }
@@ -20,9 +19,8 @@ struct ReductionReport {
 	single_line_deletions_checked bool
 }
 
-fn reduce_lines(source string, budget int, accepts fn (string) !bool) !LineReduction {
-	mut lines := source.split_into_lines()
-	mut best := source
+fn reduce_lines[T](original []T, budget int, accepts fn ([]T) !bool) !LineReduction[T] {
+	mut lines := original.clone()
 	mut groups := 2
 	mut attempts := 0
 	for lines.len > 0 {
@@ -31,15 +29,16 @@ fn reduce_lines(source string, budget int, accepts fn (string) !bool) !LineReduc
 		for start := 0; start < lines.len; start += chunk {
 			end := if start + chunk < lines.len { start + chunk } else { lines.len }
 			if attempts >= budget {
-				return LineReduction{ source: best, lines: lines.len, attempts: attempts }
+				return LineReduction[T]{
+					lines:    lines
+					attempts: attempts
+				}
 			}
 			mut candidate := lines[..start].clone()
 			candidate << lines[end..]
-			body := if candidate.len > 0 { candidate.join('\n') + '\n' } else { '' }
 			attempts++
-			if accepts(body)! {
-				lines = candidate.clone()
-				best = body
+			if accepts(candidate)! {
+				lines = candidate
 				groups = if groups > 2 { groups - 1 } else { 2 }
 				changed = true
 				break
@@ -53,16 +52,187 @@ fn reduce_lines(source string, budget int, accepts fn (string) !bool) !LineReduc
 		}
 		groups = if groups * 2 > lines.len { lines.len } else { groups * 2 }
 	}
-	return LineReduction{ source: best, lines: lines.len, attempts: attempts, complete: true }
+	return LineReduction[T]{
+		lines:    lines
+		attempts: attempts
+		complete: true
+	}
 }
 
-fn check_reduction(source string, filename string, builds []BuildOptions, expected []Outcome, scenario ExecutionCase, repeats int, include_exits bool) !bool {
+struct ReductionLine {
+	file int
+	text string
+}
+
+struct ReductionEntry {
+	path      string
+	directory bool
+}
+
+struct ReductionInput {
+	snapshot    string
+	name        string
+	project     bool
+	entries     []ReductionEntry
+	line_counts []int
+	lines       []ReductionLine
+}
+
+fn supports_reduction(path string) bool {
+	return os.is_dir(path) || (os.is_file(path) && os.file_ext(path) == '.v')
+}
+
+struct ReductionProjectWalk {
+	prefix   string
+	excluded []string
+mut:
+	entries []ReductionEntry
+	problem ?IError
+}
+
+fn (mut walk ReductionProjectWalk) visit(path string, entry os.WalkDirEntry) os.WalkDirAction {
+	if err := entry.err {
+		walk.problem = err
+		return .stop
+	}
+	if path.len <= walk.prefix.len {
+		return .proceed
+	}
+	if entry.name == '.git' || path in walk.excluded
+		|| (entry.is_dir && is_vguard_build_directory(path)) {
+		return .skip_dir
+	}
+	if entry.typ !in [.regular, .directory] {
+		walk.problem = error('minimize requires regular project files and directories: ${path}')
+		return .stop
+	}
+	walk.entries << ReductionEntry{
+		path:      path[walk.prefix.len..]
+		directory: entry.is_dir
+	}
+	return .proceed
+}
+
+fn reduction_project_entries(root string, bundles []Bundle) ![]ReductionEntry {
+	mut walk := ReductionProjectWalk{
+		prefix:   root.trim_right(os.path_separator) + os.path_separator
+		excluded: bundles.map(os.real_path(os.dir(it.artifact)))
+	}
+	os.walk_dir(root, walk.visit)!
+	if err := walk.problem {
+		return err
+	}
+	return walk.entries
+}
+
+fn snapshot_reduction_input(bundles []Bundle, snapshot string) !ReductionInput {
+	source := os.real_path(bundles[0].manifest.options.source)
+	project := os.is_dir(source)
+	root := if project { source } else { os.dir(source) }
+	name := if project { 'project' } else { os.file_name(bundles[0].manifest.options.source) }
+	entries := if project {
+		reduction_project_entries(root, bundles)!
+	} else {
+		[ReductionEntry{ path: name }]
+	}
+	os.mkdir(snapshot)!
+	mut lines := []ReductionLine{}
+	mut counts := []int{len: entries.len}
+	for index, entry in entries {
+		path := os.join_path(snapshot, entry.path)
+		if entry.directory {
+			os.mkdir(path)!
+			continue
+		}
+		original := if project { os.join_path(root, entry.path) } else { source }
+		os.cp(original, path, fail_if_exists: true)!
+		if os.file_ext(entry.path) == '.v' {
+			file_lines := os.read_file(path)!.split_into_lines()
+			counts[index] = file_lines.len
+			for line in file_lines {
+				lines << ReductionLine{ file: index, text: line }
+			}
+		}
+	}
+	return ReductionInput{
+		snapshot:    snapshot
+		name:        name
+		project:     project
+		entries:     entries
+		line_counts: counts
+		lines:       lines
+	}
+}
+
+fn (input ReductionInput) stage(directory string, lines []ReductionLine) !string {
+	source := os.join_path(directory, input.name)
+	if input.project {
+		os.mkdir(source)!
+	}
+	root := if input.project { source } else { directory }
+	mut bodies := [][]string{len: input.entries.len}
+	for line in lines {
+		bodies[line.file] << line.text
+	}
+	for index, entry in input.entries {
+		path := os.join_path(root, entry.path)
+		if entry.directory {
+			os.mkdir(path)!
+		} else if input.line_counts[index] == bodies[index].len {
+			os.cp(os.join_path(input.snapshot, entry.path), path, fail_if_exists: true)!
+		} else if bodies[index].len != 0 || !input.project {
+			body := if bodies[index].len > 0 { bodies[index].join('\n') + '\n' } else { '' }
+			os.write_file(path, body)!
+		}
+	}
+	return source
+}
+
+fn (input ReductionInput) try_candidate(lines []ReductionLine, check fn (string, string, int) !bool) !bool {
 	work := temp_directory()!
 	defer { os.rmdir_all(work) or {} }
-	input := os.join_path(work, filename)
-	os.write_file(input, source)!
+	source := input.stage(work, lines)!
+	builds := os.join_path(work, 'builds')
+	os.mkdir(builds)!
+	return check(source, builds, 1)
+}
+
+fn minimize_source(bundles []Bundle, out string, attempts int, evidence string, description string, check fn (string, string, int) !bool) !string {
+	work := temp_directory()!
+	defer { os.rmdir_all(work) or {} }
+	input := snapshot_reduction_input(bundles, os.join_path(work, 'inputs'))!
+	if !input.try_candidate(input.lines, check)! {
+		return error('the ${description} did not reproduce from a staged copy of the source')
+	}
+	reduced := reduce_lines(input.lines, attempts, fn [input, check] (candidate []ReductionLine) !bool {
+		return input.try_candidate(candidate, check)
+	})!
+	os.mkdir(out)!
+	mut saved := false
+	defer {
+		if !saved {
+			os.rmdir_all(out) or {}
+		}
+	}
+	path := input.stage(out, reduced.lines)!
+	if !check(path, work, 2)! {
+		return error('the final reduction did not reproduce the ${description} twice')
+	}
+	os.write_file(os.join_path(out, 'reduction.json'), json2.encode(ReductionReport{
+		evidence:                      evidence
+		file:                          input.name
+		original_lines:                input.lines.len
+		reduced_lines:                 reduced.lines.len
+		attempts:                      reduced.attempts
+		single_line_deletions_checked: reduced.complete
+	}, prettify: true) + '\n')!
+	saved = true
+	return path
+}
+
+fn check_reduction(source string, work string, builds []BuildOptions, expected []Outcome, scenario ExecutionCase, repeats int, include_exits bool) !bool {
 	for index, options in builds {
-		manifest := build(BuildOptions{ ...options, source: input }, os.join_path(work, 'build-${index}'), false) or {
+		manifest := build(BuildOptions{ ...options, source: source }, os.join_path(work, 'build-${index}'), false) or {
 			return false
 		}
 		bundle := open_bundle(manifest) or { return false }
@@ -91,9 +261,9 @@ fn minimize_output_difference(target Bundle, reference Bundle, scenario Executio
 	}
 	options := target.manifest.options
 	reference_options := reference.manifest.options
-	if options.source != reference_options.source || target.manifest.source_sha256 != reference.manifest.source_sha256
-		|| !os.is_file(options.source) || os.file_ext(options.source) != '.v' {
-		return error('minimize requires two builds of the same recorded .v file')
+	if !same_recorded_source(target.manifest, reference.manifest)
+		|| !supports_reduction(options.source) {
+		return error('minimize requires two builds of the same recorded V file or project')
 	}
 	mut expected := []Outcome{}
 	for bundle in [target, reference] {
@@ -120,24 +290,14 @@ fn minimize_output_difference(target Bundle, reference Bundle, scenario Executio
 			'the two builds have identical output'
 		})
 	}
-	input := os.read_file(options.source)!
-	filename := os.file_name(options.source)
 	builds := [options, reference_options]
-	if !check_reduction(input, filename, builds, expected, scenario, 1, mode.include_exits)! {
-		return error('the output difference does not reproduce from a staged copy of the source')
-	}
-
-	reduced := reduce_lines(input, attempts, fn [filename, builds, expected, scenario, mode] (candidate string) !bool {
-		return check_reduction(candidate, filename, builds, expected, scenario, 1, mode.include_exits)
-	})!
-	if !check_reduction(reduced.source, filename, builds, expected, scenario, 2, mode.include_exits)! {
-		matched := if mode.include_exits { 'results' } else { 'successful outputs' }
-		return error('the final reduction did not reproduce both ${matched} on repeat runs')
-	}
-	return save_reduction(out, filename, input, reduced, if mode.include_exits {
+	evidence := if mode.include_exits {
 		'matching_output_and_exit_status'
 	} else {
 		'matching_successful_output'
+	}
+	return minimize_source([target, reference], out, attempts, evidence, 'output difference', fn [builds, expected, scenario, mode] (candidate string, work string, repeats int) !bool {
+		return check_reduction(candidate, work, builds, expected, scenario, repeats, mode.include_exits)
 	})
 }
 
@@ -146,6 +306,7 @@ struct FailureObservation {
 	exit_code int
 	message   string
 	function  string
+	file      string
 	opcode    string
 	statement string
 	column    int
@@ -173,12 +334,10 @@ fn observe_v_panic(bundle Bundle, scenario ExecutionCase) !FailureObservation {
 	return error('the run did not report a V panic message')
 }
 
-fn check_observed_reduction(source string, filename string, options BuildOptions, expected FailureObservation, scenario ExecutionCase, repeats int, observe fn (Bundle, ExecutionCase) !FailureObservation) !bool {
-	work := temp_directory()!
-	defer { os.rmdir_all(work) or {} }
-	path := os.join_path(work, filename)
-	os.write_file(path, source)!
-	manifest := build(BuildOptions{ ...options, source: path }, os.join_path(work, 'build'), false) or { return false }
+fn check_observed_reduction(source string, work string, options BuildOptions, expected FailureObservation, scenario ExecutionCase, repeats int, observe fn (Bundle, ExecutionCase) !FailureObservation) !bool {
+	manifest := build(BuildOptions{ ...options, source: source }, os.join_path(work, 'build'), false) or {
+		return false
+	}
 	bundle := open_bundle(manifest) or { return false }
 	for _ in 0 .. repeats {
 		observed := observe(bundle, scenario) or { return false }
@@ -196,27 +355,33 @@ fn minimize_v_panic(bundle Bundle, scenario ExecutionCase, out string, attempts 
 	}
 	if scenario.harness != '' || options.memory || options.trace_hangs || options.trace_runtime
 		|| !bundle.image.runnable || bundle.image.relocatable || bundle.image.format == 'wasm'
-		|| !os.is_file(options.source) || os.file_ext(options.source) != '.v' {
-		return error('minimize --panic requires a standalone executable built from one V file')
+		|| !supports_reduction(options.source) {
+		return error('minimize --panic requires a standalone executable built from a V file or project')
 	}
 	validate_comparison_inputs(bundle)!
 	expected := observe_v_panic(bundle, scenario)!
 	if observe_v_panic(bundle, scenario)! != expected {
 		return error('the original V panic was not repeatable')
 	}
-	input := os.read_file(options.source)!
-	filename := os.file_name(options.source)
-	if !check_observed_reduction(input, filename, options, expected, scenario, 1, observe_v_panic)! {
-		return error('the panic did not reproduce from a staged copy of the original file')
+	return minimize_source([bundle], out, attempts, 'matching_v_panic_message_and_exit_status',
+		'V panic', fn [options, expected, scenario] (candidate string, work string, repeats int) !bool {
+			return check_observed_reduction(candidate, work, options, expected, scenario, repeats,
+				observe_v_panic)
+		})
+}
+
+fn reduction_location(source string, file string) !string {
+	root := os.real_path(source)
+	path := os.real_path(file)
+	if os.is_dir(root) {
+		prefix := root.trim_right(os.path_separator) + os.path_separator
+		if path.starts_with(prefix) && os.file_ext(path) == '.v' {
+			return path[prefix.len..]
+		}
+	} else if path == root {
+		return os.file_name(source)
 	}
-	reduced := reduce_lines(input, attempts, fn [filename, options, expected, scenario] (candidate string) !bool {
-		return check_observed_reduction(candidate, filename, options, expected, scenario, 1,
-			observe_v_panic)
-	})!
-	if !check_observed_reduction(reduced.source, filename, options, expected, scenario, 2, observe_v_panic)! {
-		return error('the reduced file did not reproduce the V panic twice')
-	}
-	return save_reduction(out, filename, input, reduced, 'matching_v_panic_message_and_exit_status')
+	return error('the arithmetic trap did not originate in the source input')
 }
 
 fn observe_wasm_arithmetic(bundle Bundle, scenario ExecutionCase) !FailureObservation {
@@ -232,10 +397,10 @@ fn observe_wasm_arithmetic(bundle Bundle, scenario ExecutionCase) !FailureObserv
 	report := bundle.wasm_diagnosis(outcome)
 	location := report.location or { return error('the arithmetic trap has no V source mapping') }
 	if report.kind != 'crash' || location.precision == 'caller_frame'
-		|| location.ssa_opcode !in ['sdiv', 'udiv', 'srem', 'urem']
-		|| os.real_path(location.file) != os.real_path(bundle.manifest.options.source) {
-		return error('the arithmetic trap did not originate at a mapped integer operation in the input file')
+		|| location.ssa_opcode !in ['sdiv', 'udiv', 'srem', 'urem'] {
+		return error('the arithmetic trap did not originate at a mapped integer operation')
 	}
+	file := reduction_location(bundle.manifest.options.source, location.file)!
 	source := os.read_lines(location.file)!
 	if location.line < 1 || location.line > source.len {
 		return error('the arithmetic trap source line is unavailable')
@@ -245,6 +410,7 @@ fn observe_wasm_arithmetic(bundle Bundle, scenario ExecutionCase) !FailureObserv
 		exit_code: outcome.exit_code
 		message:   cause
 		function:  location.function
+		file:      file
 		opcode:    location.ssa_opcode
 		statement: source[location.line - 1].trim_space()
 		column:    location.column
@@ -258,47 +424,17 @@ fn minimize_wasm_arithmetic(bundle Bundle, scenario ExecutionCase, out string, a
 	}
 	if scenario.harness != '' || options.memory || options.trace_hangs || options.trace_runtime
 		|| !bundle.image.runnable || bundle.image.relocatable || bundle.image.format != 'wasm'
-		|| !os.is_file(options.source) || os.file_ext(options.source) != '.v' {
-		return error('minimize --arithmetic-trap requires a standalone Wasm build of one V file')
+		|| !supports_reduction(options.source) {
+		return error('minimize --arithmetic-trap requires a standalone Wasm build of a V file or project')
 	}
 	validate_comparison_inputs(bundle)!
 	expected := observe_wasm_arithmetic(bundle, scenario)!
 	if observe_wasm_arithmetic(bundle, scenario)! != expected {
 		return error('the original arithmetic trap was not repeatable')
 	}
-	input := os.read_file(options.source)!
-	filename := os.file_name(options.source)
-	if !check_observed_reduction(input, filename, options, expected, scenario, 1, observe_wasm_arithmetic)! {
-		return error('the arithmetic trap did not reproduce from a staged copy of the original file')
-	}
-	reduced := reduce_lines(input, attempts, fn [filename, options, expected, scenario] (candidate string) !bool {
-		return check_observed_reduction(candidate, filename, options, expected, scenario, 1,
-			observe_wasm_arithmetic)
-	})!
-	if !check_observed_reduction(reduced.source, filename, options, expected, scenario, 2, observe_wasm_arithmetic)! {
-		return error('the reduced file did not reproduce the arithmetic trap twice')
-	}
-	return save_reduction(out, filename, input, reduced, 'matching_wasmtime_integer_trap_and_ssa_source')
-}
-
-fn save_reduction(out string, filename string, input string, reduced LineReduction, evidence string) !string {
-	os.mkdir(out)!
-	mut saved := false
-	defer {
-		if !saved {
-			os.rmdir_all(out) or {}
-		}
-	}
-	path := os.join_path(out, filename)
-	os.write_file(path, reduced.source)!
-	os.write_file(os.join_path(out, 'reduction.json'), json2.encode(ReductionReport{
-		evidence:                      evidence
-		file:                          filename
-		original_lines:                input.split_into_lines().len
-		reduced_lines:                 reduced.lines
-		attempts:                      reduced.attempts
-		single_line_deletions_checked: reduced.complete
-	}, prettify: true) + '\n')!
-	saved = true
-	return path
+	return minimize_source([bundle], out, attempts, 'matching_wasmtime_integer_trap_and_ssa_source',
+		'arithmetic trap', fn [options, expected, scenario] (candidate string, work string, repeats int) !bool {
+			return check_observed_reduction(candidate, work, options, expected, scenario, repeats,
+				observe_wasm_arithmetic)
+		})
 }

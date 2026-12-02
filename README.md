@@ -339,30 +339,39 @@ the replay report's `expected_binary` and `actual_binary` fields.
 
 ### Reduce a reproducer
 
-`minimize` tries line deletions in a copy of a common, single V source file.
-It requires two existing builds whose compiler and source fingerprints still match
-their manifests and whose successful outputs are repeatable and different.
+`minimize` tries line deletions in a copy of a V source file or project directory.
+It requires two existing builds of the same input whose compiler and source
+fingerprints still match their manifests and whose successful outputs are
+repeatable and different.
+Older project manifests with an empty-tree fingerprint remain usable. Their
+observed results must reproduce in the staged project before reduction starts.
 
 ```sh
 ./vguard minimize ./candidate/build.json --reference ./baseline/build.json \
   --case ./case.json --out ./reduced --attempts 32
 ```
 
-The output directory contains the reduced `.v` file and `reduction.json`.
-Both configurations are rebuilt and run twice to verify the final result.
-`single_line_deletions_checked` indicates whether the search checked all single-line
-deletions in its final candidate. Use `minimize --include-exits` to preserve
-both builds' repeatable output and exit codes, including nonzero exits. A
-runtime interruption stops reduction.
+The output directory contains `reduction.json` and either the reduced `.v` file
+or the reduced directory `project/`. For directory inputs, pass the V project root
+to `vguard build`. Reduction shares one attempt budget across all `.v` files
+and can remove a file by removing all its lines. The project copy preserves
+relative paths, `v.mod`, and regular files such as embedded assets. It skips
+`.git` and VGuard build bundles. Project inputs with symbolic links or special
+files produce an error.
 
-`minimize --panic --out <new-directory>` reduces a single V source file while
-preserving its repeatable V panic message and exit status. It verifies the
-result on two final runs.
+Both configurations are rebuilt from the saved source and run twice to verify
+the final result. `single_line_deletions_checked` indicates whether the search
+checked all single-line deletions in its final candidate. Use
+`minimize --include-exits` to preserve both builds' repeatable output and exit
+codes, including nonzero exits. A runtime interruption stops reduction.
 
-`minimize --arithmetic-trap --out <new-directory>` reduces a single source
-file for a direct Wasm build that traps on integer division by zero or integer
-division overflow. It preserves the observed Wasmtime trap, the SSA operation,
-its function and source statement, then verifies the result in two final runs.
+`minimize --panic --out <new-directory>` preserves a repeatable V panic message
+and exit status, then verifies the result on two final runs.
+
+`minimize --arithmetic-trap --out <new-directory>` reduces a direct Wasm build
+that traps on integer division by zero or integer division overflow. It
+preserves the observed Wasmtime trap, SSA operation, project-relative file,
+function, and source statement, then verifies the result on two final runs.
 
 Run `python3 benchmarks/ssa_trace.py --help` for the build-time benchmark. It
 measures elapsed time, trace size, source map growth, and equality of emitted

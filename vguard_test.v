@@ -5,22 +5,21 @@ import json2
 import os
 
 fn test_line_reduction_keeps_required_lines_and_reports_budget_exhaustion() {
-	input := 'first\nkeep\nsecond\nthird\n'
-	predicate := fn (candidate string) !bool {
-		return candidate.contains('keep')
+	input := ['first', 'keep', 'second', 'third']
+	predicate := fn (candidate []string) !bool {
+		return 'keep' in candidate
 	}
 	full := reduce_lines(input, 10, predicate) or { panic(err) }
-	assert full.source == 'keep\n'
-	assert full.lines == 1
+	assert full.lines == ['keep']
 	assert full.complete
 	limited := reduce_lines(input, 1, predicate) or { panic(err) }
 	assert limited.attempts == 1
-	assert limited.source == input
+	assert limited.lines == input
 	assert !limited.complete
-	empty := reduce_lines('last line\n', 1, fn (candidate string) !bool {
-		return candidate == ''
+	empty := reduce_lines(['last line'], 1, fn (candidate []string) !bool {
+		return candidate.len == 0
 	}) or { panic(err) }
-	assert empty.lines == 0
+	assert empty.lines.len == 0
 	assert empty.attempts == 1
 	assert empty.complete
 }

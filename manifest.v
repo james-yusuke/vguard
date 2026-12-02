@@ -174,6 +174,36 @@ fn digest(data []u8) string {
 	return sha256.sum256(data).hex()
 }
 
+struct SourceDigestWalk {
+	root        string
+	output_path string
+mut:
+	files   []string
+	problem ?IError
+}
+
+fn is_vguard_build_directory(path string) bool {
+	return os.is_file(os.join_path(path, 'build.json'))
+		&& os.is_file(os.join_path(path, 'program.vgmap.json'))
+}
+
+fn (mut walk SourceDigestWalk) visit(file string, entry os.WalkDirEntry) os.WalkDirAction {
+	if entry.is_dir && file != walk.root
+		&& (file == walk.output_path || entry.name == '.git' || is_vguard_build_directory(file)) {
+		return .skip_dir
+	}
+	if err := entry.err {
+		walk.problem = err
+		return .stop
+	}
+	if entry.typ == .regular || (entry.typ == .symbolic_link && os.is_file(file)) {
+		if os.file_ext(file) in ['.v', '.vh', '.c', '.h'] || entry.name == 'v.mod' {
+			walk.files << file
+		}
+	}
+	return .proceed
+}
+
 fn source_digest(path string, out string) !string {
 	if os.is_file(path) {
 		return digest(os.read_bytes(path)!)
@@ -181,29 +211,36 @@ fn source_digest(path string, out string) !string {
 	if !os.is_dir(path) {
 		return error('source does not exist: ${path}')
 	}
-	mut files := []string{}
-	mut problems := []string{}
-	output_path := os.real_path(out)
-	os.walk_dir(path, fn [mut files, mut problems, output_path] (file string, entry os.WalkDirEntry) os.WalkDirAction {
-		if entry.is_dir && (file == output_path || entry.name == '.git') {
-			return .skip_dir
-		}
-		if err := entry.err {
-			problems << err.msg()
-		} else if !entry.is_dir && (os.file_ext(file) in ['.v', '.vh', '.c', '.h'] || entry.name == 'v.mod') {
-			files << file
-		}
-		return .proceed
-	})!
-	if problems.len != 0 {
-		return error('could not fingerprint the build inputs: ' + problems[0])
+	root := os.real_path(path)
+	mut walk := SourceDigestWalk{ root: root, output_path: os.real_path(out) }
+	os.walk_dir(root, walk.visit)!
+	if err := walk.problem {
+		return error('could not fingerprint the build inputs: ${err.msg()}')
 	}
-	files.sort()
-	mut hashes := []string{cap: files.len}
-	for file in files {
+	walk.files.sort()
+	mut hashes := []string{cap: walk.files.len}
+	for file in walk.files {
 		hashes << file + '\x00' + digest(os.read_bytes(file)!)
 	}
 	return digest(hashes.join('\x00').bytes())
+}
+
+fn (manifest Manifest) legacy_project_digest() bool {
+	// Older builds hashed an empty listing for directories.
+	return manifest.source_sha256 == digest([]u8{}) && os.is_dir(manifest.options.source)
+}
+
+fn (manifest Manifest) source_matches(out string) !bool {
+	if manifest.legacy_project_digest() {
+		return true
+	}
+	return source_digest(manifest.options.source, out)! == manifest.source_sha256
+}
+
+fn same_recorded_source(a Manifest, b Manifest) bool {
+	return a.options.source == b.options.source
+		&& (a.source_sha256 == b.source_sha256 || a.legacy_project_digest()
+			|| b.legacy_project_digest())
 }
 
 fn artifact_name(options BuildOptions) string {
