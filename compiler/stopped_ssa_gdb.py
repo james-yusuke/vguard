@@ -155,6 +155,27 @@ def fit_retained(values, budget):
     return fitted, False
 
 
+def decode_retained(slots, cells, fp, low, budget):
+    retained = []
+    for slot in slots:
+        marker = fp + publication_offset(slot) - low
+        selected = int.from_bytes(cells[marker:marker + 8], 'little')
+        aggregate = slot.get('aggregate', False)
+        if selected != 1 and not (selected == 2 and aggregate):
+            continue
+        offset = fp + slot['offset'] - low + (selected - 1) * bank_bytes(slot)
+        width = slot['bytes']
+        payload = cells[offset:offset + width]
+        bits = '0x' + payload[::-1].hex() if aggregate else hex(int.from_bytes(payload, 'little'))
+        value = {'id': slot['value'], 'bits': bits}
+        cost = retained_size(value)
+        if cost > budget:
+            return retained, True
+        retained.append(value)
+        budget -= cost
+    return retained, False
+
+
 def read_retained(frame, inferior, record, frame_register, address, budget,
                   sealed=False, restored_fp=False):
     slots = record.get('slots', [])
@@ -182,24 +203,34 @@ def read_retained(frame, inferior, record, frame_register, address, budget,
                 return [], False, False
     except (gdb.error, ValueError, OverflowError):
         return [], False, False
-    retained = []
-    for slot in slots:
-        marker = fp + publication_offset(slot) - low
-        selected = int.from_bytes(cells[marker:marker + 8], 'little')
-        aggregate = slot.get('aggregate', False)
-        if selected != 1 and not (selected == 2 and aggregate):
-            continue
-        offset = fp + slot['offset'] - low + (selected - 1) * bank_bytes(slot)
-        width = slot['bytes']
-        payload = cells[offset:offset + width]
-        bits = '0x' + payload[::-1].hex() if aggregate else hex(int.from_bytes(payload, 'little'))
-        value = {'id': slot['value'], 'bits': bits}
-        cost = retained_size(value)
-        if cost > budget:
-            return retained, True, retired
-        retained.append(value)
-        budget -= cost
-    return retained, False, retired
+    retained, truncated = decode_retained(slots, cells, fp, low, budget)
+    return retained, truncated, retired
+
+
+def read_returned_retention(frame, inferior, slots, frame_register, pc, budget):
+    try:
+        amd64 = frame_register == 'rbp'
+        sp = int(frame.read_register('rsp' if amd64 else 'sp'))
+        # Both backends leave the saved frame pointer and return PC in
+        # the 16 bytes directly below SP at the caller's first boundary.
+        fp = sp - 16
+        low = fp + slots[-1]['offset']
+        high = fp + publication_offset(slots[0]) + 8
+        end_register = 'r10' if amd64 else 'x9'
+        if low <= 0 or high <= low or int(frame.read_register(end_register)) != high:
+            return [], False
+        if (stack_bits(inferior, fp, 8) != int(frame.read_register(frame_register))
+                or stack_bits(inferior, fp + 8, 8) != pc):
+            return [], False
+        if high - low > MAX_RETENTION_READ_BYTES:
+            return [], True
+        cells = bytes(inferior.read_memory(low, high - low))
+        measured = int(frame.read_register('r11' if amd64 else 'x14')) & ((1 << 64) - 1)
+        if retention_fingerprint(cells) != measured:
+            return [], False
+        return decode_retained(slots, cells, fp, low, budget)
+    except (gdb.error, ValueError, OverflowError):
+        return [], False
 
 
 def advance_retained_epilogue(plan, entry, target):
@@ -261,6 +292,7 @@ def collect(plan, epilogue_sample):
     starts = [region['start'] for region in ranges]
     writes = plan.get('writes', [])
     write_starts = [write['start'] for write in writes]
+    return_sites = plan.get('return_sites', {})
     frames = []
     budget = RETENTION_OUTPUT_BYTES
     threads = inferior.threads() if plan['all_frames'] else [selected]
@@ -309,6 +341,14 @@ def collect(plan, epilogue_sample):
                             retained, truncated = fit_retained(epilogue_sample['values'], budget)
                             truncated = epilogue_sample['truncated'] or truncated
                         budget -= sum(retained_size(value) for value in retained)
+                        returned, returned_truncated = [], False
+                        if index == 0 and thread.ptid == selected.ptid:
+                            callee = return_sites.get(hex(address))
+                            if callee:
+                                returned, returned_truncated = read_returned_retention(
+                                    frame, inferior, plan['retention'][callee]['slots'],
+                                    plan['frame_register'], pc, budget)
+                                budget -= sum(retained_size(value) for value in returned)
                         pending = None
                         if index == 0 and writes:
                             write_index = bisect.bisect_right(write_starts, address) - 1
@@ -327,6 +367,8 @@ def collect(plan, epilogue_sample):
                             'retained_truncated': truncated,
                             'retained_before_teardown': before_teardown,
                             'retained_after_teardown': after_teardown,
+                            'returned': returned,
+                            'returned_truncated': returned_truncated,
                             'result_bits': read_result_window(frame, region, index, relative_pc,
                                                               'result_home', plan['frame_register']),
                             'transfer_bits': read_result_window(frame, region, index, relative_pc,

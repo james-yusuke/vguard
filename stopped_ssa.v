@@ -41,6 +41,7 @@ struct RecoveryPlan {
 	ranges          []RecoveryRange
 	retention       map[string]RecoveryRetention @[omitempty]
 	writes          []RecoveryRetentionWrite     @[omitempty]
+	return_sites    map[string]string            @[omitempty]
 	homes           map[string][]NativeValueHome
 	graph           ?SsaGraph @[skip]
 }
@@ -65,6 +66,8 @@ struct DebuggerValueFrame {
 	retained_before_teardown bool
 	retained_after_teardown  bool
 	retained_truncated       bool
+	returned                 []DebuggerValue
+	returned_truncated       bool
 }
 
 struct StoppedSsaValue {
@@ -94,6 +97,14 @@ struct StoppedSsa {
 	native_successor   ?StoppedSsaSuccessor @[omitempty]
 	retained_values    []StoppedSsaValue    @[omitempty]
 	retained_truncated bool                 @[omitempty]
+}
+
+struct ReturnedSsa {
+	evidence  string = 'native_ssa_retained_after_return'
+	function  string
+	thread    int
+	values    []StoppedSsaValue
+	truncated bool @[omitempty]
 }
 
 fn stable_aggregate_widths(graph SsaGraph, loads map[int]PlacedRange, scalar_homes map[int]bool) map[int]int {
@@ -461,6 +472,7 @@ fn (bundle &Bundle) recovery_plan(all_frames bool) !RecoveryPlan {
 		}
 	}
 	writes := bundle.recovery_retention_writes(retention, homes)!
+	return_sites := bundle.recovery_return_sites(retention)!
 	if retention.len > 0 {
 		ranges << retention_gaps(ranges, retention)
 		ranges.sort(a.start < b.start)
@@ -478,6 +490,7 @@ fn (bundle &Bundle) recovery_plan(all_frames bool) !RecoveryPlan {
 		ranges:         ranges
 		retention:      retention
 		writes:         writes
+		return_sites:   return_sites
 		homes:          homes
 		graph:          graph
 	}
@@ -1164,6 +1177,7 @@ fn (bundle &Bundle) with_stopped_ssa(report Diagnosis, stop NativeStop, work str
 	graph := plan.graph or { bundle.read_ssa_graph()! }
 	mut result := []StoppedSsa{}
 	mut selected := ?StoppedSsa(none)
+	mut returned := ?ReturnedSsa(none)
 	mut has_mapped_top := false
 	mut location := report.location
 	mut location_error := report.location_error
@@ -1176,9 +1190,30 @@ fn (bundle &Bundle) with_stopped_ssa(report Diagnosis, stop NativeStop, work str
 		region := plan.region_at(address) or { continue }
 		if frame.selected && frame.index == 0 {
 			has_mapped_top = true
+			if function := plan.return_sites[hex_address(address)] {
+				evidence := 'native_ssa_retained_after_return'
+				values := read_retained_values(frame.returned, plan.retention[function].slots, evidence)
+				if values.len > 0 || frame.returned_truncated {
+					returned = ReturnedSsa{
+						evidence:  evidence
+						function:  function
+						thread:    frame.thread
+						values:    values
+						truncated: frame.returned_truncated
+					}
+				}
+			}
 		}
 		offset := address - region.start
-		retained := read_retained_values(frame, plan.retention[region.function].slots)
+		evidence := if frame.retained_before_teardown {
+			'native_ssa_retained_before_teardown'
+		} else if frame.retained_after_teardown {
+			'native_ssa_retained_after_teardown'
+		} else {
+			'native_ssa_retained_definition'
+		}
+		retained := read_retained_values(frame.retained, plan.retention[region.function].slots,
+			evidence)
 		pending := if reading := frame.pending {
 			pending_retained_definition(reading, plan.writes, address)
 		} else {
@@ -1271,7 +1306,8 @@ fn (bundle &Bundle) with_stopped_ssa(report Diagnosis, stop NativeStop, work str
 		runtime_stop:      runtime_stop
 		stopped_ssa:       selected
 		stopped_frames:    result
-		stopped_ssa_error: if selected == none { reason } else { '' }
+		returned_ssa:      returned
+		stopped_ssa_error: if selected == none && returned == none { reason } else { '' }
 	}
 }
 
@@ -1392,6 +1428,15 @@ fn write_stopped_ssa(mut out strings.Builder, report Diagnosis) {
 			for value in successor.values {
 				out.writeln('    %${value.value} = ${value.bits} (${value.bytes} bytes from ${value.storage})')
 			}
+		}
+	}
+	if returned := report.returned_ssa {
+		out.writeln('  = recovered SSA after return from ${returned.function} in thread ${returned.thread}')
+		for value in returned.values {
+			out.writeln('    %${value.value} = ${value.bits} (${value.bytes} bytes from the verified retired frame)')
+		}
+		if returned.truncated {
+			out.writeln('  = note: recovered SSA definitions exceeded the debugger capture limit')
 		}
 	}
 	if report.stopped_ssa_error != '' {

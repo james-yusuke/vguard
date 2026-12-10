@@ -28,6 +28,7 @@ struct RawRange {
 	retained_end    int                 @[omitempty]
 	retained_value  int                 @[omitempty]
 	retired_fp      int                 @[omitempty]
+	call_return     int                 @[omitempty]
 }
 
 struct NativeControlHomes {
@@ -152,6 +153,7 @@ struct PlacedRange {
 	retained_end    u64
 	retained_value  int
 	retired_fp      int
+	call_return     int
 	location        Location
 }
 
@@ -574,6 +576,11 @@ fn placed_ranges(img Image, entries []RawRange) ![]PlacedRange {
 			|| entry.retired_fp >= entry.end - entry.start) {
 			return error('invalid native frame restoration offset in ${entry.function}')
 		}
+		if entry.call_return != 0 && (img.format != 'elf' || entry.call_return < 1
+			|| entry.call_return >= entry.end - entry.start
+			|| entry.op !in ['call', 'call_sret', 'go_call', 'spawn_call']) {
+			return error('invalid native call return offset in ${entry.function}')
+		}
 		result << PlacedRange{
 			section:         section.index
 			start:           start + u64(entry.start)
@@ -592,6 +599,7 @@ fn placed_ranges(img Image, entries []RawRange) ![]PlacedRange {
 			}
 			retained_value:  entry.retained_value
 			retired_fp:      entry.retired_fp
+			call_return:     entry.call_return
 			location:        Location{
 				function:   entry.function
 				file:       entry.file

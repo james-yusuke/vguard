@@ -511,9 +511,17 @@ from the compiler's restore boundaries and verify the released stack bytes
 against a fingerprint in a scratch register. It reports a successful check
 as `native_ssa_retained_after_teardown`. This works at a direct breakpoint
 or a signal stop with the frame bytes intact. Older bundles can still use
-`--at` with `native_ssa_retained_before_teardown`. Recovery of the released
-slots ends at the return to the caller. The ABI argument and return-register
+`--at` with `native_ssa_retained_before_teardown`. The ABI argument and return-register
 recovery still applies during frame setup and teardown.
+
+With the updated compiler patch, `--retain-ssa` can also recover the callee's
+last saved scalar and aggregate values at the first instruction boundary after
+a direct call returns. GDB checks the linked call target, saved return address
+and frame pointer, and the retained bytes against the epilogue fingerprint.
+`returned_ssa` reports those values with `native_ssa_retained_after_return`
+evidence. This recovery applies before the caller executes its next instruction.
+The caller's current frame still appears in `stopped_ssa`, including the
+ARM64 call's 64-bit integer or pointer result at that boundary.
 
 ### Inspect runtime SSA values, branches, and memory dependencies
 

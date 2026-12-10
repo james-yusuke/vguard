@@ -23,6 +23,7 @@ struct Diagnosis {
 	register_snapshot  ?RegisterSnapshot  @[omitempty]
 	stopped_ssa        ?StoppedSsa        @[omitempty]
 	stopped_frames     []StoppedSsa       @[omitempty]
+	returned_ssa       ?ReturnedSsa       @[omitempty]
 	stopped_ssa_error  string             @[omitempty]
 	stack_trace        ?DebuggerStack     @[omitempty]
 	stack_error        string             @[omitempty]

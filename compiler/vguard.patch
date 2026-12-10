@@ -916,10 +916,10 @@ index 0304994c..812af349 100644
  				write_v3_crun_cache_marker(bin_file, crun_build_identity) or {}
 diff --git a/vlib/v/driver/vguard_map.v b/vlib/v/driver/vguard_map.v
 new file mode 100644
-index 00000000..b76c598c
+index 00000000..06a47b29
 --- /dev/null
 +++ b/vlib/v/driver/vguard_map.v
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,254 @@
 +module driver
 +
 +import crypto.sha256
@@ -969,6 +969,7 @@ index 00000000..b76c598c
 +	retained_end    int
 +	retained_value  int
 +	retired_fp      int
++	call_return     int
 +}
 +
 +struct VGuardRetainedSlotRecord {
@@ -1046,6 +1047,9 @@ index 00000000..b76c598c
 +		}
 +		if r.retired_fp > 0 {
 +			output.write_string(',"retired_fp":${r.retired_fp}')
++		}
++		if r.call_return > 0 {
++			output.write_string(',"call_return":${r.call_return}')
 +		}
 +		control := r.control_homes
 +		if control.prefix_through > 0 {
@@ -1172,10 +1176,10 @@ index 00000000..b76c598c
 +}
 diff --git a/vlib/v/driver/vguard_map_notd_skip_ssa.v b/vlib/v/driver/vguard_map_notd_skip_ssa.v
 new file mode 100644
-index 00000000..282e2360
+index 00000000..a77fd503
 --- /dev/null
 +++ b/vlib/v/driver/vguard_map_notd_skip_ssa.v
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,182 @@
 +module driver
 +
 +import crypto.sha256
@@ -1337,6 +1341,7 @@ index 00000000..282e2360
 +			retained_end:    r.retained_end
 +			retained_value:  r.retained_value
 +			retired_fp:      r.retired_fp
++			call_return:     r.call_return
 +			retained_slots:  r.retained_slots.map(VGuardRetainedSlotRecord{
 +				value:     it.value
 +				bytes:     it.bytes
@@ -1728,10 +1733,10 @@ index e2559088..404f955a 100644
  	mut i := 0
  	for i < text.len {
 diff --git a/vlib/v/gen/amd64/gen.v b/vlib/v/gen/amd64/gen.v
-index 0682b655..aad91840 100644
+index 0682b655..2d212838 100644
 --- a/vlib/v/gen/amd64/gen.v
 +++ b/vlib/v/gen/amd64/gen.v
-@@ -20,9 +20,26 @@ pub:
+@@ -20,9 +20,27 @@ pub:
  
  pub struct Gen {
  	m &ssa.Module
@@ -1754,13 +1759,14 @@ index 0682b655..aad91840 100644
 +	vguard_retention_low int
 +	vguard_retention_end int
 +	vguard_retired_fp    int
++	vguard_call_return   int
 +	vguard_stack_regions map[int]ssa.VGuardStackRegion
 +	elf                  &elf.ElfObject
 +	optimize_runtime     bool
  
  	stack_map      map[int]int
  	alloca_offsets map[int]int
-@@ -278,6 +295,19 @@ fn (mut g Gen) gen_post_pass() {
+@@ -278,6 +296,19 @@ fn (mut g Gen) gen_post_pass() {
  				}
  			}
  		}
@@ -1780,7 +1786,7 @@ index 0682b655..aad91840 100644
  	}
  }
  
-@@ -287,7 +317,7 @@ fn (mut g Gen) gen_func(func ssa.Function) {
+@@ -287,7 +318,7 @@ fn (mut g Gen) gen_func(func ssa.Function) {
  	}
  	dump_filter := os.getenv('V_X64_DUMP_SSA')
  	if dump_filter.len > 0 && func.name.contains(dump_filter) {
@@ -1789,7 +1795,7 @@ index 0682b655..aad91840 100644
  	}
  	if func.blocks.len == 0 {
  		// Leave unsupported bodies undefined so the linker reports the missing implementation.
-@@ -295,6 +325,9 @@ fn (mut g Gen) gen_func(func ssa.Function) {
+@@ -295,6 +326,9 @@ fn (mut g Gen) gen_func(func ssa.Function) {
  	}
  	g.curr_offset = g.elf.text_data.len
  	g.stack_map = map[int]int{}
@@ -1799,7 +1805,7 @@ index 0682b655..aad91840 100644
  	g.alloca_offsets = map[int]int{}
  	g.block_offsets = map[int]int{}
  	g.pending_labels = map[int][]int{}
-@@ -423,8 +456,15 @@ fn (mut g Gen) gen_func(func ssa.Function) {
+@@ -423,8 +457,15 @@ fn (mut g Gen) gen_func(func ssa.Function) {
  
  				// Align to 16 bytes
  				slot_offset = (slot_offset + 15) & ~0xF
@@ -1817,7 +1823,7 @@ index 0682b655..aad91840 100644
  				slot_offset += 8 // Slot for the pointer
  				g.stack_map[val_id] = -slot_offset
  			}
-@@ -503,6 +543,23 @@ fn (mut g Gen) gen_func(func ssa.Function) {
+@@ -503,6 +544,23 @@ fn (mut g Gen) gen_func(func ssa.Function) {
  		}
  	}
  
@@ -1841,7 +1847,7 @@ index 0682b655..aad91840 100644
  	g.stack_size = (slot_offset + 16) & ~0xF
  
  	g.elf.add_symbol(func.name, u64(g.curr_offset), true, 1)
-@@ -510,15 +567,27 @@ fn (mut g Gen) gen_func(func ssa.Function) {
+@@ -510,15 +568,27 @@ fn (mut g Gen) gen_func(func ssa.Function) {
  	// Prologue
  	asm_endbr64(mut g)
  	asm_push_rbp(mut g)
@@ -1871,7 +1877,7 @@ index 0682b655..aad91840 100644
  		if g.stack_size <= 127 {
  			asm_sub_rsp_imm8(mut g, u8(g.stack_size))
  		} else {
-@@ -546,6 +615,10 @@ fn (mut g Gen) gen_func(func ssa.Function) {
+@@ -546,6 +616,10 @@ fn (mut g Gen) gen_func(func ssa.Function) {
  	if g.cur_func_abi_ret_indirect && g.sret_save_offset != 0 {
  		asm_store_rbp_disp_reg(mut g, g.sret_save_offset, rdi)
  	}
@@ -1882,7 +1888,7 @@ index 0682b655..aad91840 100644
  	for i, pid in func.params {
  		is_indirect_param := i < g.cur_func_param_indirect.len
  			&& g.cur_func_param_indirect[i]
-@@ -573,8 +646,70 @@ fn (mut g Gen) gen_func(func ssa.Function) {
+@@ -573,8 +647,70 @@ fn (mut g Gen) gen_func(func ssa.Function) {
  				asm_store_rbp_disp_reg(mut g, offset, rax)
  			}
  		}
@@ -1953,7 +1959,7 @@ index 0682b655..aad91840 100644
  	for blk_id in func.blocks {
  		blk := g.m.blocks[blk_id]
  		g.block_offsets[blk_id] = g.elf.text_data.len - g.curr_offset
-@@ -588,38 +723,142 @@ fn (mut g Gen) gen_func(func ssa.Function) {
+@@ -588,38 +724,146 @@ fn (mut g Gen) gen_func(func ssa.Function) {
  			}
  		}
  
@@ -2018,6 +2024,7 @@ index 0682b655..aad91840 100644
 +					trace_start, start, val_id, phase)
 +			}
 +			g.vguard_result_ready = 0
++			g.vguard_call_return = 0
 +			g.vguard_transfer = ssa.VGuardTransferHome{}
 +			g.vguard_aggregate = 0
 +			g.gen_instr(val_id)
@@ -2065,13 +2072,16 @@ index 0682b655..aad91840 100644
 +						bytes:    g.m.vguard_scalar_width(val_id)
 +						register: 'rax'
 +					}
- 				}
++				}
 +				transfer := g.vguard_transfer
 +				transfer_ready := transfer.ready - (g.curr_offset + start)
 +				if transfer.bytes > 0 && transfer_ready > 0 && transfer_ready < end - start {
 +					range.transfer_home = ssa.VGuardTransferHome{ ...transfer, ready: transfer_ready }
 +				}
 +				range.aggregate_bytes = g.vguard_aggregate
++				if g.vguard_call_return != 0 {
++					range.call_return = g.vguard_call_return - g.curr_offset - start
+ 				}
 +				if capture_end > end {
 +					range.retained_value = captured_value
 +					range.retained_end = capture_end
@@ -2123,7 +2133,7 @@ index 0682b655..aad91840 100644
  		}
  	}
  }
-@@ -1027,8 +1266,14 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1027,8 +1271,14 @@ fn (mut g Gen) gen_instr(val_id int) {
  					g.canonicalize_narrow_int(result_typ)
  				}
  			}
@@ -2138,7 +2148,7 @@ index 0682b655..aad91840 100644
  		.store {
  			src_id := instr.operands[0]
  			ptr_id := instr.operands[1]
-@@ -1052,11 +1297,18 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1052,11 +1302,18 @@ fn (mut g Gen) gen_instr(val_id int) {
  				}
  			}
  			if g.is_zero_const(src_id) && g.is_aggregate_type(dst_type) {
@@ -2158,7 +2168,7 @@ index 0682b655..aad91840 100644
  				return
  			}
  
-@@ -1075,13 +1327,24 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1075,13 +1332,24 @@ fn (mut g Gen) gen_instr(val_id int) {
  					g.load_val_to_reg(int(r11), ptr_id)
  					g.emit_copy_memory(r11, r10, dst_elem_size)
  				} else {
@@ -2184,7 +2194,7 @@ index 0682b655..aad91840 100644
  				g.load_val_to_reg(0, src_id) // Val -> RAX
  				g.load_val_to_reg(1, ptr_id) // Ptr -> RCX
  				match store_size {
-@@ -1118,8 +1381,16 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1118,8 +1386,16 @@ fn (mut g Gen) gen_instr(val_id int) {
  						if result_off := g.stack_map[val_id] {
  							asm_lea_rbp_disp(mut g, r11, result_off)
  							g.emit_copy_memory(r11, r10, elem_size)
@@ -2201,7 +2211,7 @@ index 0682b655..aad91840 100644
  							asm_mov_rax_mem_base_disp(mut g, r10, 0)
  							g.store_reg_to_val(0, val_id)
  						}
-@@ -1130,6 +1401,10 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1130,6 +1406,10 @@ fn (mut g Gen) gen_instr(val_id int) {
  			if load_size <= 0 {
  				load_size = 8
  			}
@@ -2212,7 +2222,7 @@ index 0682b655..aad91840 100644
  			g.load_val_to_reg(1, ptr_id) // Ptr -> RCX
  			match load_size {
  				1 {
-@@ -1165,6 +1440,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1165,6 +1445,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  					asm_mov_rax_mem_rcx(mut g)
  				}
  			}
@@ -2222,7 +2232,7 @@ index 0682b655..aad91840 100644
  			g.store_reg_to_val(0, val_id)
  		}
  		.alloca {
-@@ -1234,12 +1512,18 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1234,12 +1517,18 @@ fn (mut g Gen) gen_instr(val_id int) {
  			g.load_val_to_reg(0, instr.operands[0])
  			g.load_val_to_reg(1, instr.operands[1])
  			asm_add_rax_rcx(mut g)
@@ -2241,7 +2251,7 @@ index 0682b655..aad91840 100644
  			if g.cur_func_abi_ret_indirect {
  				if g.sret_save_offset != 0 {
  					asm_load_reg_rbp_disp(mut g, rdi, g.sret_save_offset)
-@@ -1260,6 +1544,12 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1260,6 +1549,12 @@ fn (mut g Gen) gen_instr(val_id int) {
  				asm_xor_eax_eax(mut g)
  			}
  			// Cleanup Stack
@@ -2254,7 +2264,7 @@ index 0682b655..aad91840 100644
  			if g.stack_size > 0 {
  				if g.stack_size <= 127 {
  					asm_add_rsp_imm8(mut g, u8(g.stack_size))
-@@ -1272,12 +1562,18 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1272,12 +1567,18 @@ fn (mut g Gen) gen_instr(val_id int) {
  				asm_pop(mut g, Reg(g.used_regs[i]))
  			}
  			asm_pop_rbp(mut g)
@@ -2273,7 +2283,7 @@ index 0682b655..aad91840 100644
  		}
  		.br {
  			cond_id := instr.operands[0]
-@@ -1298,12 +1594,31 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1298,12 +1599,31 @@ fn (mut g Gen) gen_instr(val_id int) {
  			patch_offset := g.elf.text_data.len
  			g.emit_u32(0)
  			g.emit_phi_edge_copies(instr.block, false_blk)
@@ -2305,7 +2315,7 @@ index 0682b655..aad91840 100644
  		}
  		.switch_ {
  			g.load_val_to_reg(0, instr.operands[0]) // RAX
-@@ -1341,6 +1656,14 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1341,6 +1661,14 @@ fn (mut g Gen) gen_instr(val_id int) {
  				g.emit_copy_memory(r11, r10, src_size)
  			} else {
  				g.load_val_to_reg(0, src_id)
@@ -2320,7 +2330,7 @@ index 0682b655..aad91840 100644
  				g.store_reg_to_val(0, dest_id)
  			}
  		}
-@@ -1419,6 +1742,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1419,6 +1747,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  						}
  					}
  				}
@@ -2330,7 +2340,7 @@ index 0682b655..aad91840 100644
  				g.store_reg_to_val(0, val_id)
  			}
  		}
-@@ -1432,6 +1758,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1432,6 +1763,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  					&& g.m.type_store.types[dest_type_id].kind == .ptr_t {
  					g.load_address_of_val_to_reg(int(r10), src_id)
  					asm_mov_rax_mem_base_disp(mut g, r10, 0)
@@ -2340,7 +2350,7 @@ index 0682b655..aad91840 100644
  					g.store_reg_to_val(0, val_id)
  					return
  				}
-@@ -1447,6 +1776,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1447,6 +1781,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  						asm_cvtsd2ss_xmm0(mut g)
  						asm_movd_eax_xmm0(mut g)
  					}
@@ -2350,7 +2360,7 @@ index 0682b655..aad91840 100644
  					g.store_reg_to_val(0, val_id)
  					return
  				}
-@@ -1485,6 +1817,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1485,6 +1822,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  							}
  						}
  					}
@@ -2360,17 +2370,37 @@ index 0682b655..aad91840 100644
  					g.store_reg_to_val(0, val_id)
  				}
  			}
-@@ -1912,6 +2247,9 @@ fn (mut g Gen) gen_call(val_id int, instr ssa.Instruction) {
+@@ -1903,15 +2243,29 @@ fn (mut g Gen) gen_call(val_id int, instr ssa.Instruction) {
+ 		g.load_val_to_reg(int(r10), instr.operands[0])
+ 		asm_call_r10(mut g)
+ 	} else if fn_val.name != '' && fn_val.kind in [.unknown, .func_ref] {
++		if g.m.vguard_retention_files.len > 0 {
++			// A retained epilogue supplies the end address of its frame snapshot.
++			asm_mov_reg_imm32(mut g, r10, 0)
++		}
+ 		asm_call_rel32(mut g)
+ 		sym_idx := g.elf.add_undefined(g.c_symbol(fn_val.name))
+ 		g.elf.add_text_reloc(u64(g.elf.text_data.len), sym_idx, r_x86_64_plt32, -4)
+ 		g.emit_u32(0)
++		if g.m.vguard_retention_files.len > 0 {
++			g.vguard_call_return = g.elf.text_data.len
++		}
+ 	} else {
+ 		g.load_val_to_reg(int(r10), instr.operands[0])
  		asm_call_r10(mut g)
  	}
  
 +	if g.vguard_record_homes && !ret_indirect {
 +		g.vguard_result_ready = g.elf.text_data.len
 +	}
++	if g.vguard_call_return != 0 {
++		// Give the return a private instruction boundary before any caller code.
++		g.emit(0x90)
++	}
  	if stack_args > 0 {
  		cleanup := (stack_args + (stack_args % 2)) * 8
  		if cleanup <= 127 {
-@@ -1936,6 +2274,14 @@ fn (g &Gen) c_symbol(name string) string {
+@@ -1936,6 +2290,14 @@ fn (g &Gen) c_symbol(name string) string {
  	if mapped := g.m.export_c_names[name] {
  		return mapped
  	}
@@ -2385,7 +2415,7 @@ index 0682b655..aad91840 100644
  	return name
  }
  
-@@ -2076,6 +2422,9 @@ fn (mut g Gen) gen_c_extern_call(val_id int, instr ssa.Instruction) {
+@@ -2076,6 +2438,9 @@ fn (mut g Gen) gen_c_extern_call(val_id int, instr ssa.Instruction) {
  			g.canonicalize_narrow_int(g.m.type_store.types[abi_type])
  		}
  		if ret_kind != .void_t {
@@ -2395,7 +2425,7 @@ index 0682b655..aad91840 100644
  			g.store_reg_to_val(0, val_id)
  		}
  	}
-@@ -2096,6 +2445,12 @@ fn (mut g Gen) emit_jmp(target_idx int) {
+@@ -2096,6 +2461,12 @@ fn (mut g Gen) emit_jmp(target_idx int) {
  	}
  }
  
@@ -2408,7 +2438,7 @@ index 0682b655..aad91840 100644
  // emit_phi_edge_copies materializes the phi values selected by one CFG edge.
  fn (mut g Gen) emit_phi_edge_copies(from_blk int, to_blk int) {
  	if to_blk <= 0 || to_blk >= g.m.blocks.len {
-@@ -2113,6 +2468,10 @@ fn (mut g Gen) emit_phi_edge_copies(from_blk int, to_blk int) {
+@@ -2113,6 +2484,10 @@ fn (mut g Gen) emit_phi_edge_copies(from_blk int, to_blk int) {
  		for i := 0; i + 1 < instr.operands.len; i += 2 {
  			if int(instr.operands[i + 1]) == from_blk {
  				g.emit_phi_copy_value(instr.operands[i], value_id)
@@ -2419,7 +2449,7 @@ index 0682b655..aad91840 100644
  				break
  			}
  		}
-@@ -2645,9 +3004,47 @@ fn (mut g Gen) emit_sized_load_base_disp(base Reg, disp int, size int) {
+@@ -2645,9 +3020,47 @@ fn (mut g Gen) emit_sized_load_base_disp(base Reg, disp int, size int) {
  	}
  }
  
@@ -2467,7 +2497,7 @@ index 0682b655..aad91840 100644
  	mut offset := 0
  	for offset + 8 <= size {
  		g.emit_sized_load_base_disp(src, offset, 8)
-@@ -2772,3 +3169,8 @@ pub fn (mut g Gen) write_and_link(output string) {
+@@ -2772,3 +3185,8 @@ pub fn (mut g Gen) write_and_link(output string) {
  		panic('amd64 link failed:\n${result.output}')
  	}
  }
@@ -3091,10 +3121,10 @@ index 72251272..ac012403 100644
  	g.macho.sym_by_name[new_name] = idx
  	if pairs := g.macho.unwind_saved_pairs[old_name] {
 diff --git a/vlib/v/gen/arm64/gen.v b/vlib/v/gen/arm64/gen.v
-index 8c29d0fb..b09fdf2b 100644
+index 8c29d0fb..701bdb64 100644
 --- a/vlib/v/gen/arm64/gen.v
 +++ b/vlib/v/gen/arm64/gen.v
-@@ -5,22 +5,35 @@ import v.ssa
+@@ -5,22 +5,36 @@ import v.ssa
  // Gen stores state for ARM64 code generation.
  pub struct Gen {
  mut:
@@ -3126,6 +3156,7 @@ index 8c29d0fb..b09fdf2b 100644
 +	vguard_retention_low int
 +	vguard_retention_end int
 +	vguard_retired_fp    int
++	vguard_call_return   int
 +	vguard_stack_regions map[int]ssa.VGuardStackRegion
 +	m                    &ssa.Module  = unsafe { nil }
 +	macho                &MachOObject = unsafe { nil }
@@ -3146,7 +3177,7 @@ index 8c29d0fb..b09fdf2b 100644
  	// Register allocation tables, reused across functions (see regalloc.v).
  	ra_interval          []int
  	ra_value_block       []int
-@@ -60,7 +73,9 @@ mut:
+@@ -60,7 +74,9 @@ mut:
  	// prune_unused emits only the functions reachable from main and exports
  	// (freestanding objects register helpers the program may never call).
  pub mut:
@@ -3157,7 +3188,7 @@ index 8c29d0fb..b09fdf2b 100644
  	// freestanding links the program's own runtime definitions of libc-named
  	// symbols (see Linker.freestanding).
  	freestanding bool
-@@ -439,9 +454,21 @@ fn (mut g Gen) gen_pre_pass() {
+@@ -439,9 +455,21 @@ fn (mut g Gen) gen_pre_pass() {
  		}
  		data_offset = g.align_global_offset(data_offset, gi)
  		g.macho.add_symbol('_' + g.m.globals[gi].name, data_offset, true, 3)
@@ -3181,7 +3212,7 @@ index 8c29d0fb..b09fdf2b 100644
  }
  
  // gen_post_pass emits post pass output for arm64.
-@@ -464,8 +491,13 @@ fn (mut g Gen) gen_post_pass() {
+@@ -464,8 +492,13 @@ fn (mut g Gen) gen_post_pass() {
  			continue
  		}
  		globals_end = g.align_global_offset(globals_end, gi)
@@ -3197,7 +3228,7 @@ index 8c29d0fb..b09fdf2b 100644
  	}
  	for g.macho.data_data.len < int(globals_end) {
  		g.macho.data_data << 0
-@@ -519,6 +551,9 @@ fn (mut g Gen) gen_func(func_idx int) {
+@@ -519,6 +552,9 @@ fn (mut g Gen) gen_func(func_idx int) {
  	}
  
  	g.reset_value_slots(&func)
@@ -3207,7 +3238,7 @@ index 8c29d0fb..b09fdf2b 100644
  	g.pending_jmps.clear()
  
  	g.reset_block_offsets(&func)
-@@ -584,8 +619,16 @@ fn (mut g Gen) gen_func(func_idx int) {
+@@ -584,8 +620,16 @@ fn (mut g Gen) gen_func(func_idx int) {
  					alloc_size
  				}
  				slot_offset = (slot_offset + 15) & ~0xF
@@ -3226,7 +3257,7 @@ index 8c29d0fb..b09fdf2b 100644
  				slot_offset += 8
  			} else if instr.op != .store && instr.op != .ret && instr.op != .br && instr.op != .jmp
  				&& instr.op != .unreachable && g.value_home_reg(val_id) == 0 {
-@@ -594,6 +637,23 @@ fn (mut g Gen) gen_func(func_idx int) {
+@@ -594,6 +638,23 @@ fn (mut g Gen) gen_func(func_idx int) {
  		}
  	}
  
@@ -3250,7 +3281,7 @@ index 8c29d0fb..b09fdf2b 100644
  	g.stack_size = (slot_offset + 15) & ~0xF
  
  	fn_start := g.text_offset()
-@@ -603,7 +663,9 @@ fn (mut g Gen) gen_func(func_idx int) {
+@@ -603,7 +664,9 @@ fn (mut g Gen) gen_func(func_idx int) {
  
  	// Prologue: stp fp, lr, [sp, -16]! ; mov fp, sp ; sub sp, sp, #frame
  	g.emit32(asm_stp_fp_lr_pre())
@@ -3260,7 +3291,7 @@ index 8c29d0fb..b09fdf2b 100644
  	g.emit_frame_allocation(g.stack_size)
  	g.emit_save_callee_pairs(g.saved_callee_pairs)
  	if g.saved_callee_pairs + g.saved_float_pairs > 0 {
-@@ -627,6 +689,10 @@ fn (mut g Gen) gen_func(func_idx int) {
+@@ -627,6 +690,10 @@ fn (mut g Gen) gen_func(func_idx int) {
  	mut reg_idx := 0
  	mut float_reg_idx := 0
  	mut stack_arg_off := 16
@@ -3271,7 +3302,7 @@ index 8c29d0fb..b09fdf2b 100644
  	for _, pid in func.params {
  		param_val := g.m.values[pid]
  		param_size := g.m.type_size(param_val.typ)
-@@ -636,22 +702,62 @@ fn (mut g Gen) gen_func(func_idx int) {
+@@ -636,22 +703,62 @@ fn (mut g Gen) gen_func(func_idx int) {
  				// Float arg arrives in dN; move the bit pattern to x8 and spill.
  				g.emit32(asm_fmov_x_d(Reg(8), float_reg_idx))
  				g.emit_store_fp(8, off)
@@ -3334,7 +3365,7 @@ index 8c29d0fb..b09fdf2b 100644
  				stack_arg_off += 8
  			}
  			continue
-@@ -663,22 +769,196 @@ fn (mut g Gen) gen_func(func_idx int) {
+@@ -663,22 +770,200 @@ fn (mut g Gen) gen_func(func_idx int) {
  				g.emit_store_fp(reg_idx, off + wi * 8)
  				reg_idx++
  			}
@@ -3435,6 +3466,7 @@ index 8c29d0fb..b09fdf2b 100644
 +					trace_start, start, val_id, phase)
 +			}
 +			g.vguard_result_ready = 0
++			g.vguard_call_return = 0
 +			g.vguard_transfer = ssa.VGuardTransferHome{}
 +			g.vguard_aggregate = 0
  			g.gen_instr(val_id)
@@ -3491,6 +3523,9 @@ index 8c29d0fb..b09fdf2b 100644
 +					range.transfer_home = ssa.VGuardTransferHome{ ...transfer, ready: transfer_ready }
 +				}
 +				range.aggregate_bytes = g.vguard_aggregate
++				if g.vguard_call_return != 0 {
++					range.call_return = g.vguard_call_return - fn_start - start
++				}
 +				if capture_end > end {
 +					range.retained_value = captured_value
 +					range.retained_end = capture_end
@@ -3531,7 +3566,7 @@ index 8c29d0fb..b09fdf2b 100644
  		}
  	}
  
-@@ -1016,9 +1296,16 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1016,9 +1301,16 @@ fn (mut g Gen) gen_instr(val_id int) {
  
  			src_val := g.m.values[src_id]
  			if src_val.kind == .string_literal {
@@ -3549,7 +3584,7 @@ index 8c29d0fb..b09fdf2b 100644
  				if g.is_string_struct_type(dest_type) {
  					g.emit32(asm_str(Reg(8), Reg(ptr_reg)))
  					g.emit32(asm_str_imm(Reg(10), Reg(ptr_reg), 1))
-@@ -1026,13 +1313,31 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1026,13 +1318,31 @@ fn (mut g Gen) gen_instr(val_id int) {
  					g.emit_store_typed(8, ptr_reg, dest_type)
  				}
  			} else {
@@ -3584,7 +3619,7 @@ index 8c29d0fb..b09fdf2b 100644
  				if src_size > 8 && g.is_value_aggregate_type(src_val.typ) {
  					if src_off := g.stack_slot(src_id) {
  						copy_size := g.aggregate_store_size(ptr_id, src_val.typ)
-@@ -1072,8 +1377,20 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1072,8 +1382,20 @@ fn (mut g Gen) gen_instr(val_id int) {
  					g.emit_store_fp(10, off + 8)
  				}
  			} else {
@@ -3606,7 +3641,7 @@ index 8c29d0fb..b09fdf2b 100644
  				if result_size > 8 && g.is_value_aggregate_type(val.typ) {
  					if val.typ > 0 && val.typ < g.m.type_store.types.len {
  						if off := g.stack_slot(val_id) {
-@@ -1101,6 +1418,10 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1101,6 +1423,10 @@ fn (mut g Gen) gen_instr(val_id int) {
  									g.emit_load_reg_offset(Reg(8), Reg(ptr_reg), wi * 8)
  									g.emit_store_fp(8, off + wi * 8)
  								}
@@ -3617,7 +3652,7 @@ index 8c29d0fb..b09fdf2b 100644
  								if copy_words < total_words {
  									g.emit_mov_imm(8, 0)
  									for wi in copy_words .. total_words {
-@@ -1113,6 +1434,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1113,6 +1439,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  					}
  				}
  				g.emit_load_typed(8, ptr_reg, val.typ)
@@ -3627,7 +3662,7 @@ index 8c29d0fb..b09fdf2b 100644
  				g.store_val(8, val_id)
  			}
  		}
-@@ -1123,6 +1447,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1123,6 +1452,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  			base_reg := g.load_val(instr.operands[0], 8)
  			off_reg := g.load_val(instr.operands[1], 9)
  			g.emit32(asm_add_reg(Reg(8), Reg(base_reg), Reg(off_reg)))
@@ -3637,7 +3672,7 @@ index 8c29d0fb..b09fdf2b 100644
  			g.store_val(8, val_id)
  		}
  		.add, .sub, .mul, .sdiv, .srem, .udiv, .urem, .and_, .or_, .xor, .shl, .ashr, .lshr {
-@@ -1197,6 +1524,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1197,6 +1529,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  				g.emit_wrap_to_width(8, val.typ)
  			}
  
@@ -3647,7 +3682,7 @@ index 8c29d0fb..b09fdf2b 100644
  			g.store_val(8, val_id)
  		}
  		.fadd, .fsub, .fmul, .fdiv, .frem {
-@@ -1268,6 +1598,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1268,6 +1603,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  			src_reg := g.load_val(instr.operands[0], 8)
  			g.emit32(asm_sub_reg(Reg(8), xzr, Reg(src_reg)))
  			g.emit_wrap_to_width(8, val.typ)
@@ -3657,7 +3692,7 @@ index 8c29d0fb..b09fdf2b 100644
  			g.store_val(8, val_id)
  		}
  		.zext {
-@@ -1285,6 +1618,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1285,6 +1623,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  				} else if src_reg != 8 {
  					g.emit32(asm_mov_reg(Reg(8), Reg(src_reg)))
  				}
@@ -3667,7 +3702,7 @@ index 8c29d0fb..b09fdf2b 100644
  				g.store_val(8, val_id)
  			}
  		}
-@@ -1315,6 +1651,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1315,6 +1656,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  					}
  				}
  
@@ -3677,7 +3712,7 @@ index 8c29d0fb..b09fdf2b 100644
  				g.store_val(8, val_id)
  			}
  		}
-@@ -1348,6 +1687,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1348,6 +1692,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  				} else if src_reg != 8 {
  					g.emit32(asm_mov_reg(Reg(8), Reg(src_reg)))
  				}
@@ -3687,7 +3722,7 @@ index 8c29d0fb..b09fdf2b 100644
  				g.store_val(8, val_id)
  			}
  		}
-@@ -1356,7 +1698,7 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1356,7 +1703,7 @@ fn (mut g Gen) gen_instr(val_id int) {
  				src_id := instr.operands[0]
  				src_typ := g.m.values[src_id].typ
  				if g.is_aggregate_type(val.typ) {
@@ -3696,7 +3731,7 @@ index 8c29d0fb..b09fdf2b 100644
  					return
  				}
  				// The builder lowers f32<->f64 casts as a bitcast. Those need a
-@@ -1389,6 +1731,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1389,6 +1736,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  			g.gen_call(val_id, instr)
  		}
  		.ret {
@@ -3706,7 +3741,7 @@ index 8c29d0fb..b09fdf2b 100644
  			if g.cur_func_sret_offset != 0 {
  				ret_size := g.m.type_size(g.cur_func_ret_type)
  				n_words := (ret_size + 7) / 8
-@@ -1474,7 +1819,13 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1474,7 +1824,13 @@ fn (mut g Gen) gen_instr(val_id int) {
  
  			g.emit32(asm_cbnz(Reg(cond_reg), 2))
  			g.emit_branch_to_block(else_blk)
@@ -3720,7 +3755,7 @@ index 8c29d0fb..b09fdf2b 100644
  		}
  		.jmp {
  			if instr.operands.len < 1 {
-@@ -1483,6 +1834,9 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1483,6 +1839,9 @@ fn (mut g Gen) gen_instr(val_id int) {
  			target_blk := int(instr.operands[0])
  			g.emit_phi_edge_copies(instr.block, target_blk)
  			g.emit_branch_to_block(target_blk)
@@ -3730,7 +3765,7 @@ index 8c29d0fb..b09fdf2b 100644
  		}
  		.unreachable {
  			g.emit32(asm_udf())
-@@ -1496,18 +1850,18 @@ fn (mut g Gen) gen_instr(val_id int) {
+@@ -1496,18 +1855,18 @@ fn (mut g Gen) gen_instr(val_id int) {
  			false_jump := g.text_offset()
  			g.emit32(asm_b(0))
  			// Copy the selected value's full representation, including aggregates.
@@ -3752,22 +3787,64 @@ index 8c29d0fb..b09fdf2b 100644
  			}
  		}
  		.struct_init {}
-@@ -1984,6 +2338,14 @@ fn (mut g Gen) gen_call(val_id int, instr ssa.Instruction) {
+@@ -1925,6 +2284,11 @@ fn (mut g Gen) gen_call(val_id int, instr ssa.Instruction) {
+ 		target_reg := g.load_val(fn_ref_id, 16)
+ 		g.emit32(asm_blr(Reg(target_reg)))
+ 	} else {
++		retain_return := !is_c_extern && g.m.vguard_retention_files.len > 0
++		if retain_return {
++			// A retained epilogue supplies the end address of its frame snapshot.
++			g.emit_mov_imm(9, 0)
++		}
+ 		target := if is_c_extern { -1 } else { g.fn_offsets[fn_name] or { -1 } }
+ 		if target >= 0 {
+ 			offset := (target - g.text_offset()) / 4
+@@ -1934,6 +2298,11 @@ fn (mut g Gen) gen_call(val_id int, instr ssa.Instruction) {
+ 			g.macho.add_reloc(g.text_offset(), sym_idx, arm64_reloc_branch26, true)
+ 			g.emit32(asm_bl(0))
+ 		}
++		if retain_return {
++			g.vguard_call_return = g.text_offset()
++			// Give the return a private instruction boundary before any caller code.
++			g.emit32(asm_nop())
++		}
+ 	}
+ 
+ 	if out_stack_size > 0 {
+@@ -1970,7 +2339,8 @@ fn (mut g Gen) gen_call(val_id int, instr ssa.Instruction) {
+ 			}
+ 		}
+ 		// Float results are returned in d0: move the bit pattern into x0.
+-		if g.is_float_type(instr.typ) || g.call_returns_float(fn_ref) {
++		float_result := g.is_float_type(instr.typ) || g.call_returns_float(fn_ref)
++		if float_result {
+ 			g.emit32(asm_fmov_x_d(Reg(0), 0))
+ 		} else if g.is_bool_type(instr.typ) {
+ 			// A C callee declared `bool` returns a C `bool` or an `int` (glibc's
+@@ -1984,6 +2354,22 @@ fn (mut g Gen) gen_call(val_id int, instr ssa.Instruction) {
  			// Boolean) must not compare as nonzero through them.
  			g.emit_wrap_to_width(0, instr.typ)
  		}
 +		if g.vguard_record_homes {
++			bytes := g.m.vguard_scalar_width(val_id)
++			// A full-width integer or pointer is already complete in x0 at
++			// the return boundary, before the caller adjusts its stack.
++			ready := if g.vguard_call_return > 0 && bytes == 8 && !float_result {
++				g.vguard_call_return
++			} else {
++				g.text_offset()
++			}
 +			g.vguard_transfer = ssa.VGuardTransferHome{
 +				value:    val_id
-+				ready:    g.text_offset()
-+				bytes:    g.m.vguard_scalar_width(val_id)
++				ready:    ready
++				bytes:    bytes
 +				register: 'x0'
 +			}
 +		}
  		g.store_val(0, val_id)
  	}
  }
-@@ -2463,6 +2825,12 @@ fn (mut g Gen) emit_branch_to_block(blk_id int) {
+@@ -2463,6 +2849,12 @@ fn (mut g Gen) emit_branch_to_block(blk_id int) {
  	}
  }
  
@@ -3780,7 +3857,7 @@ index 8c29d0fb..b09fdf2b 100644
  // emit_phi_edge_copies emits emit phi edge copies output for arm64.
  fn (mut g Gen) emit_phi_edge_copies(from_blk int, to_blk int) {
  	if to_blk < 0 || to_blk >= g.m.blocks.len {
-@@ -2485,14 +2853,17 @@ fn (mut g Gen) emit_phi_edge_copies(from_blk int, to_blk int) {
+@@ -2485,14 +2877,17 @@ fn (mut g Gen) emit_phi_edge_copies(from_blk int, to_blk int) {
  				continue
  			}
  			src_id := instr.operands[oi]
@@ -3800,7 +3877,7 @@ index 8c29d0fb..b09fdf2b 100644
  	if dst_id <= 0 || dst_id >= g.m.values.len {
  		return
  	}
-@@ -2532,6 +2903,14 @@ fn (mut g Gen) emit_phi_copy_value(src_id int, dst_id int) {
+@@ -2532,6 +2927,14 @@ fn (mut g Gen) emit_phi_copy_value(src_id int, dst_id int) {
  	if src_reg != 8 {
  		g.emit32(asm_mov_reg(Reg(8), Reg(src_reg)))
  	}
@@ -3815,7 +3892,7 @@ index 8c29d0fb..b09fdf2b 100644
  	g.store_val(8, dst_id)
  }
  
-@@ -3216,3 +3595,8 @@ fn parse_arm64_int(s string) i64 {
+@@ -3216,3 +3619,8 @@ fn parse_arm64_int(s string) i64 {
  	wrapped := i64(n)
  	return if neg { -wrapped } else { wrapped }
  }
@@ -5781,10 +5858,10 @@ index 4c81b3e1..2f1442ce 100644
  		}
 diff --git a/vlib/v/ssa/vguard.v b/vlib/v/ssa/vguard.v
 new file mode 100644
-index 00000000..87ca8c2e
+index 00000000..493adc31
 --- /dev/null
 +++ b/vlib/v/ssa/vguard.v
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,356 @@
 +module ssa
 +
 +import v.token
@@ -5812,6 +5889,7 @@ index 00000000..87ca8c2e
 +	retained_end    int
 +	retained_value  int
 +	retired_fp      int
++	call_return     int
 +}
 +
 +// VGuardResultHome identifies the completed scalar result before its final store.

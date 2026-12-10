@@ -1,5 +1,7 @@
 module main
 
+import os
+
 struct NativeRetainedSlot {
 	value     int
 	bytes     int
@@ -22,6 +24,7 @@ struct NativeRetention {
 }
 
 struct RecoveryRetention {
+	entry u64 @[skip]
 	start u64
 	end   u64
 	slots []NativeRetainedSlot
@@ -67,6 +70,7 @@ fn (bundle &Bundle) recovery_retention() !map[string]RecoveryRetention {
 			ids[slot.value] = true
 		}
 		interval := RecoveryRetention{
+			entry: symbol.address
 			start: symbol.address + u64(record.start)
 			end:   symbol.address + u64(record.end)
 			slots: record.slots
@@ -81,6 +85,69 @@ fn (bundle &Bundle) recovery_retention() !map[string]RecoveryRetention {
 		}
 	}
 	return retention
+}
+
+fn direct_call_displacement(code []u8, backend string) ?i64 {
+	if backend == 'amd64' {
+		if code.len != 6 || code[0] != 0xe8 || code[5] != 0x90 {
+			return none
+		}
+		bits := number(code, 1, 4) or { return none }
+		return i64(i32(bits))
+	}
+	if code.len != 8 {
+		return none
+	}
+	call := number(code, 0, 4) or { return none }
+	nop := number(code, 4, 4) or { return none }
+	if call >> 26 != 0b100101 || nop != 0xd503201f {
+		return none
+	}
+	// AArch64 BL is relative to the branch instruction, not the return PC.
+	return i64(i32(call << 6) >> 4) - 4
+}
+
+fn (bundle &Bundle) recovery_return_sites(retention map[string]RecoveryRetention) !map[string]string {
+	mut sites := map[string]string{}
+	if retention.len == 0 || !bundle.ranges.any(it.call_return > 0) {
+		return sites
+	}
+	mut entries := map[u64]string{}
+	for range in bundle.ranges {
+		if range.retired_fp > 0 {
+			if record := retention[range.location.function] {
+				entries[record.entry] = range.location.function
+			}
+		}
+	}
+	if entries.len == 0 {
+		return sites
+	}
+	data := os.read_bytes(bundle.artifact)!
+	backend := bundle.manifest.options.backend
+	length := if backend == 'amd64' { u64(5) } else { u64(4) }
+	nop := if backend == 'amd64' { u64(1) } else { u64(4) }
+	for range in bundle.ranges {
+		if range.call_return == 0 {
+			continue
+		}
+		before := u64(range.call_return)
+		if before < length || before + nop > range.end - range.start {
+			return error('native call return does not contain a call and its continuation')
+		}
+		section := bundle.image.section(range.section)!
+		relative := range.start + before
+		code := view(data, section.offset + relative - length, length + nop)!
+		displacement := direct_call_displacement(code, backend) or {
+			return error('native call continuation does not match the linked machine code')
+		}
+		pc := section.address + relative
+		target := u64(i64(pc) + displacement)
+		if function := entries[target] {
+			sites[hex_address(pc)] = function
+		}
+	}
+	return sites
 }
 
 // These ranges are used only by the debugger. They never enter resolve's source map.
@@ -112,16 +179,16 @@ fn retention_gaps(ranges []RecoveryRange, retention map[string]RecoveryRetention
 	return result
 }
 
-fn read_retained_values(frame DebuggerValueFrame, slots []NativeRetainedSlot) []StoppedSsaValue {
-	if frame.retained.len == 0 {
+fn read_retained_values(readings []DebuggerValue, slots []NativeRetainedSlot, evidence string) []StoppedSsaValue {
+	if readings.len == 0 {
 		return []
 	}
 	mut by_value := map[int]NativeRetainedSlot{}
 	for slot in slots {
 		by_value[slot.value] = slot
 	}
-	mut values := []StoppedSsaValue{cap: frame.retained.len}
-	for reading in frame.retained {
+	mut values := []StoppedSsaValue{cap: readings.len}
+	for reading in readings {
 		slot := by_value[reading.id] or { continue }
 		bits := if slot.aggregate {
 			if !reading.bits.starts_with('0x') || i64(reading.bits.len) != 2 + i64(slot.bytes) * 2
@@ -143,13 +210,7 @@ fn read_retained_values(frame DebuggerValueFrame, slots []NativeRetainedSlot) []
 			storage:      'frame_retention'
 			frame_offset: slot.offset
 			argument:     slot.argument
-			evidence:     if frame.retained_before_teardown {
-				'native_ssa_retained_before_teardown'
-			} else if frame.retained_after_teardown {
-				'native_ssa_retained_after_teardown'
-			} else {
-				'native_ssa_retained_definition'
-			}
+			evidence:     evidence
 		}
 	}
 	values.sort(a.value < b.value)

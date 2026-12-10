@@ -1189,10 +1189,21 @@ fn test_retention_gaps_do_not_replace_source_locations() {
 			DebuggerValue{ id: 9, bits: '0x1234' },
 		]
 	}
-	values := read_retained_values(readings, slots)
+	values := read_retained_values(readings.retained, slots, 'native_ssa_retained_definition')
 	assert values.len == 1
 	assert values[0].value == 7 && values[0].bits == '0x1234'
 	assert values[0].evidence == 'native_ssa_retained_definition'
+}
+
+fn test_linked_direct_calls_require_a_dedicated_return_instruction() {
+	assert direct_call_displacement([u8(0xe8), 0xfc, 0xff, 0xff, 0xff, 0x90], 'amd64')? == -4
+	assert direct_call_displacement([u8(0x04), 0, 0, 0x94, 0x1f, 0x20, 0x03, 0xd5],
+		'arm64')? == 12
+	assert direct_call_displacement([u8(0xfe), 0xff, 0xff, 0x97, 0x1f, 0x20, 0x03, 0xd5],
+		'arm64')? == -12
+	assert direct_call_displacement([u8(0xe8), 0xfc, 0xff, 0xff, 0xff, 0xc3], 'amd64') == none
+	assert direct_call_displacement([u8(0x04), 0, 0, 0x14, 0x1f, 0x20, 0x03, 0xd5],
+		'arm64') == none
 }
 
 const retained_frame_fixture = 'module main
@@ -1258,6 +1269,28 @@ fn test_gdb_retains_values_in_unmapped_and_recursive_frames() {
 		first := calls[0]
 		last := calls[2]
 		section := bundle.image.section(last.section) or { panic(err) }
+		assert last.call_return > 0
+		// This run breaks after the actual return without sampling the callee.
+		resume := section.address + last.start + u64(last.call_return)
+		assert plan.return_sites[hex_address(resume)] == 'factor'
+		return_report := bundle.run(ExecutionCase{}, recover_ssa: true, stop_at: resume) or {
+			panic(err)
+		}
+		assert return_report.kind == 'stopped' && return_report.address == hex_address(resume)
+		from_callee := return_report.returned_ssa or { panic('missing returned frame') }
+		assert from_callee.function == 'factor'
+		assert from_callee.evidence == 'native_ssa_retained_after_return'
+		assert from_callee.values.any(it.argument && it.bits == '0x595')
+		caller := return_report.stopped_ssa or { panic(return_report.stopped_ssa_error) }
+		assert caller.frame == 0 && caller.location.function == 'recursive'
+		assert caller.retained_values.any(it.value == first.location.ssa_value && it.bits == '0x59e')
+		assert caller.values.any(it.value == last.location.ssa_value && it.bits == '0x2716'
+			&& it.storage == 'result_register')
+		nop := if arch == 'amd64' { u64(1) } else { u64(4) }
+		past_return := bundle.run(ExecutionCase{}, recover_ssa: true, stop_at: resume + nop) or {
+			panic(err)
+		}
+		assert past_return.kind == 'stopped' && past_return.returned_ssa == none
 		address := section.address + last.end
 		gap := plan.region_at(address) or { panic('missing recovery gap after leaf call') }
 		assert gap.retained_only
@@ -1415,5 +1448,16 @@ fn main() {
 		copied := loaded.stopped_ssa or { panic(loaded.stopped_ssa_error) }
 		assert copied.frame == 0
 		assert copied.retained_values.any(!it.argument && it.bytes == 24 && it.bits == expected)
+		plan := bundle.recovery_plan(false) or { panic(err) }
+		resume := plan.return_sites.keys().filter(plan.return_sites[it] == 'read_payload')
+		assert resume.len == 1
+		resume_pc := parse_address(resume[0]) or { panic(err) }
+		after_return := bundle.run(ExecutionCase{}, recover_ssa: true, stop_at: resume_pc) or {
+			panic(err)
+		}
+		assert after_return.kind == 'stopped' && after_return.address == resume[0]
+		returned_frame := after_return.returned_ssa or { panic('missing returned aggregate frame') }
+		assert returned_frame.function == 'read_payload'
+		assert returned_frame.values.any(!it.argument && it.bytes == 24 && it.bits == expected)
 	}
 }
