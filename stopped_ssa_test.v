@@ -1206,6 +1206,21 @@ fn test_linked_direct_calls_require_a_dedicated_return_instruction() {
 		'arm64') == none
 }
 
+fn test_linked_indirect_calls_require_a_store_of_the_actual_call_register() {
+	x86 := [u8(0x4c), 0x89, 0x55, 0xe8, 0x41, 0xff, 0xd2, 0x90]
+	assert matches_indirect_call(x86, 'amd64', -24)
+	assert !matches_indirect_call(x86, 'amd64', -32)
+	assert matches_indirect_call([u8(0x4c), 0x89, 0x95, 0xf8, 0xfe, 0xff, 0xff, 0x41, 0xff, 0xd2,
+		0x90], 'amd64', -264)
+	assert !matches_indirect_call([u8(0x4c), 0x89, 0x5d, 0xe8, 0x41, 0xff, 0xd2, 0x90],
+		'amd64', -24)
+	arm := [u8(0xb0), 0x83, 0x1e, 0xf8, 0x00, 0x02, 0x3f, 0xd6, 0x1f, 0x20, 0x03, 0xd5]
+	assert matches_indirect_call(arm, 'arm64', -24)
+	assert !matches_indirect_call(arm, 'arm64', -32)
+	assert !matches_indirect_call([u8(0xb0), 0x83, 0x1e, 0xf8, 0x20, 0x02, 0x3f, 0xd6, 0x1f, 0x20,
+		0x03, 0xd5], 'arm64', -24)
+}
+
 const retained_frame_fixture = 'module main
 
 @[noinline]
@@ -1272,7 +1287,7 @@ fn test_gdb_retains_values_in_unmapped_and_recursive_frames() {
 		assert last.call_return > 0
 		// This run breaks after the actual return without sampling the callee.
 		resume := section.address + last.start + u64(last.call_return)
-		assert plan.return_sites[hex_address(resume)] == 'factor'
+		assert plan.returns.sites[hex_address(resume)].function == 'factor'
 		return_report := bundle.run(ExecutionCase{}, recover_ssa: true, stop_at: resume) or {
 			panic(err)
 		}
@@ -1449,7 +1464,7 @@ fn main() {
 		assert copied.frame == 0
 		assert copied.retained_values.any(!it.argument && it.bytes == 24 && it.bits == expected)
 		plan := bundle.recovery_plan(false) or { panic(err) }
-		resume := plan.return_sites.keys().filter(plan.return_sites[it] == 'read_payload')
+		resume := plan.returns.sites.keys().filter(plan.returns.sites[it].function == 'read_payload')
 		assert resume.len == 1
 		resume_pc := parse_address(resume[0]) or { panic(err) }
 		after_return := bundle.run(ExecutionCase{}, recover_ssa: true, stop_at: resume_pc) or {
@@ -1459,5 +1474,95 @@ fn main() {
 		returned_frame := after_return.returned_ssa or { panic('missing returned aggregate frame') }
 		assert returned_frame.function == 'read_payload'
 		assert returned_frame.values.any(!it.argument && it.bytes == 24 && it.bits == expected)
+	}
+}
+
+const indirect_return_fixture = 'module main
+
+#flag @DIR/helper.o
+fn C.getchar() int
+fn C.fixture_callback() fn (u64) u64
+
+@[noinline]
+fn alpha(value u64) u64 {
+	return value * 7 + 3
+}
+
+@[noinline]
+fn beta(value u64) u64 {
+	return value * 11 + 7
+}
+
+@[noinline]
+fn apply_callback(callback fn (u64) u64, value u64) u64 {
+	return callback(value) + 1
+}
+
+fn main() {
+	choice := C.getchar()
+	if choice == 97 {
+		assert apply_callback(alpha, 9) == 67
+	} else if choice == 98 {
+		assert apply_callback(beta, 9) == 107
+	} else {
+		assert apply_callback(C.fixture_callback(), 9) == 123
+	}
+}
+'
+
+fn test_gdb_recovers_the_callee_at_a_reused_indirect_return_site() {
+	compiler := os.getenv('VGUARD_TEST_COMPILER')
+	arch := $if amd64 { 'amd64' } $else $if arm64 { 'arm64' } $else { '' }
+	if compiler == '' || os.user_os() != 'linux' || arch == '' {
+		return
+	}
+	recovery_test_gdb() or { return }
+	dir := temp_directory() or { panic(err) }
+	defer { os.rmdir_all(dir) or {} }
+	source := os.join_path(dir, 'indirect.v')
+	os.write_file(source, indirect_return_fixture) or { panic(err) }
+	helper_source := os.join_path(dir, 'helper.c')
+	os.write_file(helper_source, '#include <stdint.h>
+static uint64_t outside(uint64_t value) { return 13 * value + 5; }
+uint64_t (*fixture_callback(void))(uint64_t) { return outside; }
+') or { panic(err) }
+	helper := capture(Command{
+		executable: executable('clang') or { panic(err) }
+		args:       ['-fPIC', '-c', helper_source, '-o', os.join_path(dir, 'helper.o')]
+	}) or { panic(err) }
+	assert helper.exit_code == 0, helper.stderr
+	for prod in [false, true] {
+		built := build(BuildOptions{
+			source:     source
+			compiler:   os.real_path(compiler)
+			backend:    arch
+			target:     'linux/' + arch
+			prod:       prod
+			retain_ssa: true
+			args:       ['-cc', 'clang', '-gc', 'none']
+		}, os.join_path(dir, 'build-${prod}'), false) or { panic(err) }
+		bundle := open_bundle(built) or { panic(err) }
+		plan := bundle.recovery_plan(false) or { panic(err) }
+		calls := bundle.ranges.filter(it.location.function == 'apply_callback' && it.call_target_slot < 0)
+		assert calls.len == 1
+		call := calls[0]
+		section := bundle.image.section(call.section) or { panic(err) }
+		pc := section.address + call.start + u64(call.call_return)
+		assert plan.returns.sites[hex_address(pc)].target_slot == call.call_target_slot
+		for i, input in ['a', 'b', 'x'] {
+			scenario := ExecutionCase{ stdin: input }
+			report := bundle.run(scenario, recover_ssa: true, stop_at: pc) or { panic(err) }
+			assert report.kind == 'stopped' && report.address == hex_address(pc)
+			caller := report.stopped_ssa or { panic(report.stopped_ssa_error) }
+			assert caller.values.any(it.value == call.location.ssa_value
+				&& it.bits == ['0x42', '0x6a', '0x7a'][i])
+			if i == 2 {
+				assert report.returned_ssa == none
+				continue
+			}
+			returned := report.returned_ssa or { panic('no retained values from the indirect callee') }
+			assert returned.indirect && returned.function == ['alpha', 'beta'][i]
+			assert returned.values.any(it.argument && it.bits == '0x9')
+		}
 	}
 }

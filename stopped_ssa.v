@@ -41,7 +41,7 @@ struct RecoveryPlan {
 	ranges          []RecoveryRange
 	retention       map[string]RecoveryRetention @[omitempty]
 	writes          []RecoveryRetentionWrite     @[omitempty]
-	return_sites    map[string]string            @[omitempty]
+	returns         RecoveryReturns
 	homes           map[string][]NativeValueHome
 	graph           ?SsaGraph @[skip]
 }
@@ -67,6 +67,7 @@ struct DebuggerValueFrame {
 	retained_after_teardown  bool
 	retained_truncated       bool
 	returned                 []DebuggerValue
+	returned_target          string
 	returned_truncated       bool
 }
 
@@ -104,6 +105,7 @@ struct ReturnedSsa {
 	function  string
 	thread    int
 	values    []StoppedSsaValue
+	indirect  bool @[omitempty]
 	truncated bool @[omitempty]
 }
 
@@ -472,7 +474,7 @@ fn (bundle &Bundle) recovery_plan(all_frames bool) !RecoveryPlan {
 		}
 	}
 	writes := bundle.recovery_retention_writes(retention, homes)!
-	return_sites := bundle.recovery_return_sites(retention)!
+	returns := bundle.recovery_returns(retention)!
 	if retention.len > 0 {
 		ranges << retention_gaps(ranges, retention)
 		ranges.sort(a.start < b.start)
@@ -490,7 +492,7 @@ fn (bundle &Bundle) recovery_plan(all_frames bool) !RecoveryPlan {
 		ranges:         ranges
 		retention:      retention
 		writes:         writes
-		return_sites:   return_sites
+		returns:        returns
 		homes:          homes
 		graph:          graph
 	}
@@ -1190,15 +1192,21 @@ fn (bundle &Bundle) with_stopped_ssa(report Diagnosis, stop NativeStop, work str
 		region := plan.region_at(address) or { continue }
 		if frame.selected && frame.index == 0 {
 			has_mapped_top = true
-			if function := plan.return_sites[hex_address(address)] {
+			if site := plan.returns.sites[hex_address(address)] {
+				function := if site.target_slot != 0 {
+					plan.returns.entries[frame.returned_target]
+				} else {
+					site.function
+				}
 				evidence := 'native_ssa_retained_after_return'
 				values := read_retained_values(frame.returned, plan.retention[function].slots, evidence)
-				if values.len > 0 || frame.returned_truncated {
+				if function != '' && (values.len > 0 || frame.returned_truncated) {
 					returned = ReturnedSsa{
 						evidence:  evidence
 						function:  function
 						thread:    frame.thread
 						values:    values
+						indirect:  site.target_slot != 0
 						truncated: frame.returned_truncated
 					}
 				}

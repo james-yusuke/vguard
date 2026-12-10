@@ -9,26 +9,27 @@ const map_version = 1
 const max_recovery_aggregate_bytes = 256
 
 struct RawRange {
-	function        string
-	symbol          string
-	body            int
-	start           int
-	end             int
-	value           int
-	op              string
-	file            string
-	line            int
-	column          int
-	recovery_prefix int                 @[omitempty]
-	return_home     ?NativeReturnHome   @[omitempty]
-	control_homes   ?NativeControlHomes @[omitempty]
-	result_home     ?NativeResultHome   @[omitempty]
-	transfer_home   ?NativeTransferHome @[omitempty]
-	aggregate_bytes int                 @[omitempty]
-	retained_end    int                 @[omitempty]
-	retained_value  int                 @[omitempty]
-	retired_fp      int                 @[omitempty]
-	call_return     int                 @[omitempty]
+	function         string
+	symbol           string
+	body             int
+	start            int
+	end              int
+	value            int
+	op               string
+	file             string
+	line             int
+	column           int
+	recovery_prefix  int                 @[omitempty]
+	return_home      ?NativeReturnHome   @[omitempty]
+	control_homes    ?NativeControlHomes @[omitempty]
+	result_home      ?NativeResultHome   @[omitempty]
+	transfer_home    ?NativeTransferHome @[omitempty]
+	aggregate_bytes  int                 @[omitempty]
+	retained_end     int                 @[omitempty]
+	retained_value   int                 @[omitempty]
+	retired_fp       int                 @[omitempty]
+	call_return      int                 @[omitempty]
+	call_target_slot int                 @[omitempty]
 }
 
 struct NativeControlHomes {
@@ -140,21 +141,22 @@ pub:
 }
 
 struct PlacedRange {
-	section         int
-	start           u64
-	end             u64
-	function_start  u64
-	recovery_prefix int
-	return_home     ?NativeReturnHome
-	control_homes   ?NativeControlHomes
-	result_home     ?NativeResultHome
-	transfer_home   ?NativeTransferHome
-	aggregate_bytes int
-	retained_end    u64
-	retained_value  int
-	retired_fp      int
-	call_return     int
-	location        Location
+	section          int
+	start            u64
+	end              u64
+	function_start   u64
+	recovery_prefix  int
+	return_home      ?NativeReturnHome
+	control_homes    ?NativeControlHomes
+	result_home      ?NativeResultHome
+	transfer_home    ?NativeTransferHome
+	aggregate_bytes  int
+	retained_end     u64
+	retained_value   int
+	retired_fp       int
+	call_return      int
+	call_target_slot int
+	location         Location
 }
 
 struct Bundle {
@@ -578,29 +580,35 @@ fn placed_ranges(img Image, entries []RawRange) ![]PlacedRange {
 		}
 		if entry.call_return != 0 && (img.format != 'elf' || entry.call_return < 1
 			|| entry.call_return >= entry.end - entry.start
-			|| entry.op !in ['call', 'call_sret', 'go_call', 'spawn_call']) {
+			|| entry.op !in ['call', 'call_sret', 'call_indirect', 'go_call', 'spawn_call']
+			|| (entry.op == 'call_indirect' && entry.call_target_slot == 0)) {
 			return error('invalid native call return offset in ${entry.function}')
 		}
+		if entry.call_target_slot != 0 && (entry.op != 'call_indirect' || entry.call_return == 0
+			|| entry.call_target_slot > -8 || entry.call_target_slot % 8 != 0) {
+			return error('invalid native indirect call target slot in ${entry.function}')
+		}
 		result << PlacedRange{
-			section:         section.index
-			start:           start + u64(entry.start)
-			end:             start + u64(entry.end)
-			function_start:  start
-			recovery_prefix: entry.recovery_prefix
-			return_home:     entry.return_home
-			control_homes:   entry.control_homes
-			result_home:     entry.result_home
-			transfer_home:   entry.transfer_home
-			aggregate_bytes: entry.aggregate_bytes
-			retained_end:    if entry.retained_end > 0 {
+			section:          section.index
+			start:            start + u64(entry.start)
+			end:              start + u64(entry.end)
+			function_start:   start
+			recovery_prefix:  entry.recovery_prefix
+			return_home:      entry.return_home
+			control_homes:    entry.control_homes
+			result_home:      entry.result_home
+			transfer_home:    entry.transfer_home
+			aggregate_bytes:  entry.aggregate_bytes
+			retained_end:     if entry.retained_end > 0 {
 				start + u64(entry.retained_end)
 			} else {
 				0
 			}
-			retained_value:  entry.retained_value
-			retired_fp:      entry.retired_fp
-			call_return:     entry.call_return
-			location:        Location{
+			retained_value:   entry.retained_value
+			retired_fp:       entry.retired_fp
+			call_return:      entry.call_return
+			call_target_slot: entry.call_target_slot
+			location:         Location{
 				function:   entry.function
 				file:       entry.file
 				line:       entry.line

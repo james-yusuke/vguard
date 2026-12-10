@@ -516,10 +516,14 @@ recovery still applies during frame setup and teardown.
 
 With the updated compiler patch, `--retain-ssa` can also recover the callee's
 last saved scalar and aggregate values at the first instruction boundary after
-a direct call returns. GDB checks the linked call target, saved return address
-and frame pointer, and the retained bytes against the epilogue fingerprint.
+a direct or indirect call returns. Direct calls identify the callee from the
+linked instruction. For indirect calls in an instrumented caller, the compiler
+saves the actual target register to the stack just before the call. Recovery
+matches that address to a retained function's entry. GDB checks the saved return address and frame pointer,
+and verifies the retained bytes against the epilogue fingerprint.
 `returned_ssa` reports those values with `native_ssa_retained_after_return`
-evidence. This recovery applies before the caller executes its next instruction.
+evidence and adds `indirect: true` for an indirect call. This recovery applies
+before the caller executes its next instruction.
 The caller's current frame still appears in `stopped_ssa`, including the
 ARM64 call's 64-bit integer or pointer result at that boundary.
 

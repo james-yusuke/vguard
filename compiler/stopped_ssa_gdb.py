@@ -233,6 +233,21 @@ def read_returned_retention(frame, inferior, slots, frame_register, pc, budget):
         return [], False
 
 
+def read_indirect_target(frame, inferior, frame_register, slot, base, preferred_base):
+    try:
+        fp = int(frame.read_register(frame_register))
+        sp = int(frame.read_register('rsp' if frame_register == 'rbp' else 'sp'))
+        address = fp + slot
+        if not fp or not sp or address < sp or address + 8 > fp:
+            return ''
+        target = stack_bits(inferior, address, 8)
+        if target >= base:
+            return hex(target - base + preferred_base)
+    except (gdb.error, ValueError, OverflowError):
+        pass
+    return ''
+
+
 def advance_retained_epilogue(plan, entry, target):
     thread = gdb.selected_thread()
     if thread is None:
@@ -292,7 +307,9 @@ def collect(plan, epilogue_sample):
     starts = [region['start'] for region in ranges]
     writes = plan.get('writes', [])
     write_starts = [write['start'] for write in writes]
-    return_sites = plan.get('return_sites', {})
+    returns = plan.get('returns', {})
+    return_sites = returns.get('sites', {})
+    return_entries = returns.get('entries', {})
     frames = []
     budget = RETENTION_OUTPUT_BYTES
     threads = inferior.threads() if plan['all_frames'] else [selected]
@@ -342,8 +359,16 @@ def collect(plan, epilogue_sample):
                             truncated = epilogue_sample['truncated'] or truncated
                         budget -= sum(retained_size(value) for value in retained)
                         returned, returned_truncated = [], False
+                        returned_target = ''
                         if index == 0 and thread.ptid == selected.ptid:
-                            callee = return_sites.get(hex(address))
+                            site = return_sites.get(hex(address), {})
+                            callee = site.get('function')
+                            slot = site.get('target_slot')
+                            if slot:
+                                returned_target = read_indirect_target(
+                                    frame, inferior, plan['frame_register'], slot, base,
+                                    plan['preferred_base'])
+                                callee = return_entries.get(returned_target)
                             if callee:
                                 returned, returned_truncated = read_returned_retention(
                                     frame, inferior, plan['retention'][callee]['slots'],
@@ -368,6 +393,7 @@ def collect(plan, epilogue_sample):
                             'retained_before_teardown': before_teardown,
                             'retained_after_teardown': after_teardown,
                             'returned': returned,
+                            'returned_target': returned_target,
                             'returned_truncated': returned_truncated,
                             'result_bits': read_result_window(frame, region, index, relative_pc,
                                                               'result_home', plan['frame_register']),
